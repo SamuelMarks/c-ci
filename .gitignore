@@ -25,3 +25,7 @@ ninja-bin/
 # Temporary patch / backup files
 *.bak
 *.rej
+
+# Vagrant & OpenWatcom local state
+.vagrant/
+.watcom/

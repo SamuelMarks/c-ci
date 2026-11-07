@@ -23,6 +23,9 @@ from clang.cindex import (
     CompilationDatabaseError,
 )
 
+if getattr(Cursor, "__hash__", None) is None:
+    Cursor.__hash__ = lambda self: self.hash  # type: ignore[method-assign]
+
 DEFAULT_IGNORE_CALLERS = ["test_*", "TEST*", "main"]
 DEFAULT_IGNORE_CALLEES = ["*_free", "*_destroy", "printf"]
 
@@ -510,6 +513,10 @@ def setup_libclang(libclang_path: Optional[str]) -> None:
                 "/usr/lib/x86_64-linux-gnu/libclang.so*",
                 "/usr/local/lib/libclang.so*",
                 "/usr/lib/libclang.so*",
+                "/opt/homebrew/Cellar/llvm*/*/lib/libclang.dylib",
+                "/opt/homebrew/lib/libclang.dylib",
+                "/usr/local/Cellar/llvm*/*/lib/libclang.dylib",
+                "/usr/local/lib/libclang.dylib",
             ]
             found = False
             for pattern in search_paths:

@@ -1,0 +1,182 @@
+# -*- mode: ruby -*-
+# vi: set ft=ruby :
+
+# ## Overview
+# Configuration and definition file for the FreeDOS (16-bit / 32-bit DOS) Vagrant environment
+# with automated **OpenWatcom v2** toolchain installation and a scripted **CMake + CTest**
+# build-and-test pipeline.
+#
+# ## Building the Base Image (`bento/freedos`)
+# This Vagrantfile uses the `bento/freedos` base box. If the box is not yet
+# registered in your local Vagrant installation (`vagrant box list`), build and
+# register it from the sibling `bento` repository:
+#
+# ```sh
+# cd ../../../bento
+# ./freedos-builder.sh all
+# ```
+#
+# ## Usage & Provisioning
+#
+# 1. **Boot the FreeDOS VM and install OpenWatcom v2**:
+#    ```sh
+#    vagrant up
+#    ```
+#
+# 2. **Run the scripted CMake + OpenWatcom + CTest pipeline**:
+#    ```sh
+#    # Built-in sample CMake project:
+#    vagrant provision --provision-with cmake_ctest_example
+#
+#    # c-str-span (16-bit Real Mode I86 and 32-bit Protected Mode I386):
+#    CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I86 vagrant provision --provision-with cmake_ctest_example
+#    CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I386 vagrant provision --provision-with cmake_ctest_example
+#
+#    # c89stringutils (16-bit Real Mode I86 and 32-bit Protected Mode I386):
+#    CMAKE_PROJECT_DIR=../../../c89stringutils DOS_TARGET_ARCH=I86 vagrant provision --provision-with cmake_ctest_example
+#    CMAKE_PROJECT_DIR=../../../c89stringutils DOS_TARGET_ARCH=I386 vagrant provision --provision-with cmake_ctest_example
+#    ```
+
+require_relative "../dos_openwatcom_ci"
+
+# Attempt to load the Bento FreeDOS Vagrant plugin (`bento/vagrant_freedos`)
+# from installed gems or from a sibling `bento` repository checkout.
+begin
+  require "bento/vagrant_freedos"
+rescue LoadError
+  [
+    File.expand_path("../../bento/lib", __dir__),
+    File.expand_path("../../../bento/lib", __dir__)
+  ].each do |bento_lib|
+    $LOAD_PATH.unshift(bento_lib) if File.directory?(bento_lib) && !$LOAD_PATH.include?(bento_lib)
+  end
+  begin
+    require "bento/vagrant_freedos"
+  rescue LoadError
+    # Fallback if the plugin is not present; standard Vagrant configuration still parses.
+  end
+end
+
+if defined?(Bento::VagrantFreedos::Plugin) && defined?(Vagrant)
+  Bento::VagrantFreedos::Plugin.register_with_vagrant!(Vagrant)
+end
+
+Vagrant.configure("2") do |config|
+  # Only insert SSH keys on targets that actually use SSH.
+  config.ssh.insert_key = false
+
+  # Define the FreeDOS (16-bit / 32-bit x86 DOS) guest
+  config.vm.define "freedos", primary: true do |t|
+    t.vm.box = ENV["FREEDOS_BOX"] || "bento/freedos"
+    t.vm.guest = :freedos
+    t.vm.communicator = :freedos
+    t.vm.allow_fstab_modification = false
+    t.vm.allow_hosts_modification = false
+
+    serial_host = ENV["FREEDOS_SERIAL_HOST"] || "127.0.0.1"
+    serial_port = DosOpenWatcomCI.resolve_serial_port(
+      __dir__,
+      serial_host,
+      default_port: 2323,
+      env_var: "FREEDOS_SERIAL_PORT",
+      state_filename: "freedos_serial_port"
+    )
+
+    if defined?(Bento::VagrantFreedos::Config)
+      Bento::VagrantFreedos::Config.configure_machine(
+        t,
+        host: serial_host,
+        port: serial_port,
+        sync_drive: "D:",
+        work_dir: "D:#{DosOpenWatcomCI::BS}"
+      )
+    end
+
+    # Synchronize the repository root (`../..`) with the FreeDOS `D:` drive
+    t.vm.synced_folder "../..", "/vagrant",
+      type: :freedos_sync,
+      drive: "D:",
+      sync_direction: :bidirectional,
+      crlf_convert: true,
+      exclude: [".git/", ".vagrant/", "builds/", "vagrant/"]
+
+    t.vm.provider :qemu do |qe|
+      host_cpu = RbConfig::CONFIG["host_cpu"].to_s.downcase
+      is_arm = host_cpu.include?("arm") || host_cpu.include?("aarch64")
+      accel = is_arm ? "tcg" : (RUBY_PLATFORM.include?("darwin") ? "hvf:tcg" : "kvm:tcg")
+
+      qe.arch = "i386"
+      qe.machine = "pc,accel=#{accel}"
+      qe.cpu = is_arm ? "max" : "pentium2"
+      qe.smp = "1"
+      qe.memory = "64M"
+      qe.net_device = nil
+      qe.drive_interface = "ide"
+      qe.firmware_format = nil
+      qe.debug_port = serial_port
+      qe.ssh_port = (ENV["FREEDOS_QEMU_SSH_PORT"] || (50_000 + (serial_port % 10_000))).to_i
+      qe.ssh_auto_correct = true
+      qe.extra_qemu_args = [
+        "-vga", "std",
+        "-rtc", "base=localtime"
+      ]
+    end
+
+    t.vm.provider :libvirt do |lv|
+      lv.memory = 64
+      lv.cpus = 1
+    end
+
+    t.vm.provider :virtualbox do |vb|
+      vb.memory = 64
+      vb.cpus = 1
+      vb.check_guest_additions = false
+      vb.customize ["modifyvm", :id, "--uart1", "0x3f8", "4"]
+      vb.customize ["modifyvm", :id, "--uartmode1", "tcpserver", serial_port.to_s]
+    end
+
+    t.vm.provider "utm" do |utm|
+      utm.check_guest_additions = false
+    end
+
+    # -----------------------------------------------------------------------
+    # Trigger 1: Install OpenWatcom v2 (Host cross-compiler + FreeDOS guest runtime)
+    # Runs automatically after `vagrant up` and `vagrant provision`.
+    # -----------------------------------------------------------------------
+    t.trigger.after [:up, :provision] do |trigger|
+      trigger.name = "install_openwatcom"
+      trigger.ruby do |_env, machine|
+        prov_with = ARGV.each_cons(2).find { |a, _b| a == "--provision-with" }&.last
+        if prov_with.nil? || prov_with.split(",").include?("install_openwatcom") || prov_with.split(",").include?("cmake_ctest_example")
+          DosOpenWatcomCI.install_openwatcom!(machine, __dir__, serial_port, dos_flavor: :freedos, dos_version: "1.3")
+        end
+      end
+    end
+
+    # -----------------------------------------------------------------------
+    # Trigger 2: Scripted Example of CMake + OpenWatcom + CTest on FreeDOS
+    # Runs when invoked via:
+    #   vagrant provision --provision-with cmake_ctest_example
+    # or when `FREEDOS_RUN_CMAKE_EXAMPLE=1` is set in the environment.
+    # -----------------------------------------------------------------------
+    t.trigger.after [:up, :provision] do |trigger|
+      trigger.name = "cmake_ctest_example"
+      trigger.ruby do |_env, machine|
+        prov_with = ARGV.each_cons(2).find { |a, _b| a == "--provision-with" }&.last
+        explicit_example = prov_with && prov_with.split(",").include?("cmake_ctest_example")
+        env_example = ENV["FREEDOS_RUN_CMAKE_EXAMPLE"] == "1"
+
+        if explicit_example || env_example
+          DosOpenWatcomCI.run_cmake_ctest_example!(
+            machine,
+            __dir__,
+            serial_host,
+            serial_port,
+            dos_flavor: :freedos,
+            dos_version: "1.3"
+          )
+        end
+      end
+    end
+  end
+end

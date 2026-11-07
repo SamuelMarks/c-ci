@@ -345,7 +345,7 @@ jobs:
 
       - name: Setup Cygwin
         if: matrix.compiler == 'cygwin'
-        uses: cygwin/cygwin-install-action@v6
+        uses: cygwin/cygwin-install-action@v7
         with:
           packages: |
             cmake

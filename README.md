@@ -29,7 +29,7 @@ This is public for anyone to use. Here's where I use it:
     *   **Windows:** MSVC 2026 (Latest), MSVC 2022, MinGW, Cygwin *(MSVC 2005 support requires a self-hosted runner and is configured but disabled by default)*.
     *   **Linux:** Ubuntu with GCC and Clang. *Alpine Linux (musl) is supported via local Docker scripts.*
     *   **macOS:** Apple Clang.
-    *   **Legacy Systems:** DOS via OpenWatcom *(local build script only)*.
+    *   **DOS (16-bit Real Mode `I86` & 32-bit Protected Mode `I386`):** Automated CMake + OpenWatcom v2 + CTest cross-compilation, high-speed `SERGET.COM` binary transfer, and guest test execution across **Microsoft MS-DOS 1.25**, **MS-DOS 2.0**, **MS-DOS 4.00**, and **FreeDOS 1.3** via `run_dos_watcom_matrix.sh` / `run_dos_watcom_matrix.cmd` and Vagrant (`vagrant/freedos`, `vagrant/msdos`).
 *   **Valgrind Memory Checking:** Automatically run `ctest -T memcheck` with valgrind on Linux runners.
 *   **Custom Package Management:** Easily install extra dependencies per-platform using native package managers (`extra_apt_packages`, `extra_brew_packages`, `extra_winget_packages`, `extra_cygwin_packages`).
 *   **Target Linking:** Shared (`/MD`, `/MDd`) vs Static (`/MT`, `/MTd`) CRT linkage; Shared Library (`.dll`, `.so`, `.dylib`) vs Static Library (`.lib`, `.a`) output.
@@ -146,9 +146,40 @@ You can run specific environments directly if you are investigating a targeted i
 *   `build_msvc2026.cmd` / `build_msvc2022.cmd` / `build_msvc2005.cmd`
 *   `build_mingw.cmd` / `build_cygwin.cmd`
 *   `build_docker_ubuntu.cmd` / `build_docker_alpine.cmd` *(Requires Docker)*
-*   `build_dos_watcom.cmd` *(Requires OpenWatcom installed at `C:\usr\WATCOM`)*
+*   `build_dos_watcom.sh` / `build_dos_watcom.cmd` *(OpenWatcom v2 DOS CMake builder)*
+*   `run_dos_watcom_matrix.sh` / `run_dos_watcom_matrix.cmd` *(Full Multi-DOS OpenWatcom v2 + CMake + CTest matrix runner across FreeDOS, MS-DOS 4.0, MS-DOS 2.0, and MS-DOS 1.25)*
 *   `build_msvc_analyze.cmd` *(Runs MSVC Static Code Analysis)*
-*   `build_macos.sh` *(Must be executed directly on a macOS host)*
+*   `build_macos.sh` / `build_macos.cmd` *(Executes macOS Clang variations)*
+
+### Multi-DOS (`MS-DOS 1.25`, `MS-DOS 2.0`, `MS-DOS 4.00`, `FreeDOS`) OpenWatcom v2 CMake + CTest Matrix
+
+You can cross-compile and execute full CTest suites inside genuine **Microsoft MS-DOS 1.25**, **MS-DOS 2.0**, **MS-DOS 4.00**, and **FreeDOS** virtual machines using **OpenWatcom v2** and the `bento/freedos`, `bento/msdos-1.25`, `bento/msdos-2.0`, and `bento/msdos-4.0` Vagrant boxes:
+
+```sh
+# Run the complete 10-target DOS matrix (FreeDOS I86 + I386, MS-DOS 4.0 I86, MS-DOS 2.0 I86, MS-DOS 1.25 I86)
+# across both c-str-span and c89stringutils:
+./run_dos_watcom_matrix.sh --os all --project c-str-span,c89stringutils
+
+# Or target a specific DOS OS / project / architecture:
+./run_dos_watcom_matrix.sh --os msdos-1.25 --project c-str-span,c89stringutils --arch I86
+./run_dos_watcom_matrix.sh --os freedos --project c-str-span --arch I86,I386
+
+# Direct Vagrant provisioning examples (FreeDOS 16-bit I86 & 32-bit I386 via DOS32A.EXE):
+(cd vagrant/freedos && vagrant up)
+(cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I86 vagrant provision --provision-with cmake_ctest_example)
+(cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I386 vagrant provision --provision-with cmake_ctest_example)
+(cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c89stringutils DOS_TARGET_ARCH=I86 vagrant provision --provision-with cmake_ctest_example)
+(cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c89stringutils DOS_TARGET_ARCH=I386 vagrant provision --provision-with cmake_ctest_example)
+
+# Direct Vagrant provisioning examples (Microsoft MS-DOS 4.00, 2.0, and 1.25 in 16-bit Real Mode I86):
+(cd vagrant/msdos && vagrant up msdos_40 msdos_20 msdos_125)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span vagrant provision msdos_40 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c89stringutils vagrant provision msdos_40 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span vagrant provision msdos_20 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c89stringutils vagrant provision msdos_20 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span vagrant provision msdos_125 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c89stringutils vagrant provision msdos_125 --provision-with cmake_ctest_example)
+```
 
 ---
 
