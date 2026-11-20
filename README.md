@@ -29,7 +29,8 @@ This is public for anyone to use. Here's where I use it:
     *   **Windows:** MSVC 2026 (Latest), MSVC 2022, MinGW, Cygwin *(MSVC 2005 support requires a self-hosted runner and is configured but disabled by default)*.
     *   **Linux:** Ubuntu with GCC and Clang. *Alpine Linux (musl) is supported via local Docker scripts.*
     *   **macOS:** Apple Clang.
-    *   **DOS (16-bit Real Mode `I86` & 32-bit Protected Mode `I386`):** Automated CMake + OpenWatcom v2 + CTest cross-compilation, high-speed `SERGET.COM` binary transfer, and guest test execution across **Microsoft MS-DOS 1.25**, **MS-DOS 2.0**, **MS-DOS 4.00**, and **FreeDOS 1.3** via `run_dos_watcom_matrix.sh` / `run_dos_watcom_matrix.cmd` and Vagrant (`vagrant/freedos`, `vagrant/msdos`).
+    *   **WebAssembly:** Emscripten (`emcc` + Node.js CTest execution).
+    *   **DOS (Strictly Opt-In, 16-bit Real Mode `I86` & 32-bit Protected Mode `I386`):** Parallel GitHub Actions (`with: msdos_testing: true`) and local headless QEMU / Vagrant orchestration using **OpenWatcom v2** + **`SamuelMarks/bento`**, `SERGET.COM` high-speed serial upload, and `DOS32A.EXE` across **Microsoft MS-DOS 4.00**, **MS-DOS 2.00**, **MS-DOS 1.25**, and **FreeDOS 1.3**.
 *   **Valgrind Memory Checking:** Automatically run `ctest -T memcheck` with valgrind on Linux runners.
 *   **Custom Package Management:** Easily install extra dependencies per-platform using native package managers (`extra_apt_packages`, `extra_brew_packages`, `extra_winget_packages`, `extra_cygwin_packages`).
 *   **Target Linking:** Shared (`/MD`, `/MDd`) vs Static (`/MT`, `/MTd`) CRT linkage; Shared Library (`.dll`, `.so`, `.dylib`) vs Static Library (`.lib`, `.a`) output.
@@ -106,6 +107,12 @@ jobs:
       # Optional: Disable environment variable inheritance for CMake/CTest
       disable_env_inheritance: true
 
+      # Optional (Opt-in only): Cross-compile with OpenWatcom v2 and run CTest on MS-DOS (4.00, 2.00, 1.25)
+      msdos_testing: false
+      # msdos_versions: '4.0,2.0,1.25'   # Also supports 'freedos' or JSON array
+      # msdos_archs: 'I86,I386'          # 16-bit Real Mode (I86) & 32-bit Protected Mode (I386)
+      # msdos_cmake_configure_flags: ''  # Extra CMake flags applied only to MS-DOS builds
+
       # Optional: Inject arbitrary environment variables into the job via JSON
       env_vars: ${{ toJson(env) }}
 
@@ -115,6 +122,19 @@ jobs:
       MY_CUSTOM_VAR: "Hello World"
 ```
 
+### Opt-In MS-DOS Workflow Inputs (`c-cmake-ci.yml`)
+
+| Input | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `msdos_testing` | `boolean` | `false` | Strictly opt-in gate. When `false` (default), zero MS-DOS jobs run. |
+| `msdos_versions` | `string` | `'4.0,2.0,1.25'` | Comma-separated list or JSON array of DOS targets (`4.0`, `2.0`, `1.25`, `freedos`, `msdos`, or `all`). |
+| `msdos_archs` | `string` | `'I86,I386'` | Comma-separated CPU target modes tested per DOS guest (`I86` 16-bit Real Mode, `I386` 32-bit Protected Mode). |
+| `msdos_cmake_configure_flags` | `string` | `''` | Extra CMake configure flags appended exclusively to MS-DOS builds. |
+| `bento_repo` | `string` | `'SamuelMarks/bento'` | GitHub repository providing Bento MS-DOS / FreeDOS image builders and serial communicator. |
+| `bento_ref` | `string` | `'multi-os-qemu-aarch64'` | Branch, tag, or commit SHA of `bento_repo` to check out on CI runners. |
+| `c_ci_repo` | `string` | `'SamuelMarks/c-ci'` | GitHub repository providing `c-ci` standalone DOS matrix scripts. |
+| `c_ci_ref` | `string` | `'master'` | Branch, tag, or commit SHA of `c_ci_repo` to check out on CI runners. |
+
 ---
 
 ## 💻 Local Build and Testing Scripts
@@ -123,10 +143,10 @@ In addition to the GitHub Actions workflow, this repository provides a suite of 
 
 ### Duplicating CI Locally
 You can run the major GitHub Actions variations directly on your development machine. We provide tools to dynamically parse and run the CI workflows locally without pushing:
-*   **`replicate_gh_matrix.py`:** A Python script that parses the `.github/workflows/c-cmake-ci.yml` file to extract the matrix of jobs, and allows running specific MSVC, Apple Clang, or Linux GCC/Clang jobs locally to replicate CI behavior. It handles cross-platform execution intelligently (running macOS jobs natively on macOS, Linux jobs via Docker/WSL, and MSVC jobs via Windows or WINE).
-*   **`duplicate_gh_actions.cmd`:** Runs the full suite sequentially, simulating the GitHub Actions matrix for MSVC (2026, 2022, 2005), MinGW, Cygwin, Ubuntu (via Docker), and Alpine (via Docker).
-*   **`build_all_parallel.ps1`:** Runs the same builds in parallel using PowerShell jobs for drastically reduced local test times.
-*   **`build_all.cmd` / `build_all_serial.cmd`:** Alternative entry points for sequential batch testing.
+*   **`replicate_gh_matrix.py`:** Parses `.github/workflows/ci.yml` or `c-cmake-ci.yml` to extract and run MSVC, Apple Clang, Linux GCC/Clang, MinGW, Cygwin, Emscripten, and (when `msdos_testing: true` or `--msdos` is passed; `--no-msdos` to skip) MS-DOS OpenWatcom v2 + QEMU jobs locally or via Docker.
+*   **`duplicate_gh_actions.cmd`:** Runs the full suite sequentially for MSVC (2026, 2022, 2005), MinGW, and Cygwin, plus MS-DOS when opted in via `--msdos`, `MSDOS_TESTING=1`, or `msdos_testing: true` in `.github/workflows/*.yml`.
+*   **`build_all_parallel.ps1`:** Runs local builds in parallel PowerShell jobs (accepting `-Msdos` or `MSDOS_TESTING=1` for opt-in MS-DOS testing).
+*   **`build_all.cmd` / `build_all_serial.cmd`:** Sequential batch entry points (accepting `--msdos` or `MSDOS_TESTING=1` for opt-in MS-DOS testing).
 
 ### WINE Support for MSVC on macOS / Linux
 You do not need a Windows machine to test MSVC! This repository includes robust wrappers to run the Microsoft Visual C++ compiler directly on macOS and Linux using WINE.
@@ -134,7 +154,7 @@ You do not need a Windows machine to test MSVC! This repository includes robust 
 *   **`build_msvc2026_wine.cmd`:** Compiles your project using the modern MSVC 2026 compiler through WINE.
 
 ### Pre-commit Orchestration
-*   **`precommit_matrix.py`:** A cross-platform matrix build tool that orchestrates pre-commit checks locally. It handles running `cppcheck`, CMake builds, executing tests via `ctest`, running memory leak detection with `valgrind`, and automatically generating shields/badges for your `README.md`. It gracefully detects and utilizes WINE if you are testing MSVC targets on Unix-like systems.
+*   **`precommit_matrix.py`:** A cross-platform matrix build tool that orchestrates pre-commit checks locally. It handles running `cppcheck`, CMake builds, executing tests via `ctest`, running memory leak detection with `valgrind`, opt-in MS-DOS builds/tests (`build msdos` / `test msdos`, skipped unless `msdos_testing: true` or `MSDOS_TESTING=1`), and automatically generating shields/badges for your `README.md`. It gracefully detects and utilizes WINE if you are testing MSVC targets on Unix-like systems.
 
 ### Passing Extra Arguments to Local Scripts
 All local build scripts now accept extra arguments that are passed directly to the underlying `cmake -S` configuration step.
@@ -151,34 +171,37 @@ You can run specific environments directly if you are investigating a targeted i
 *   `build_msvc_analyze.cmd` *(Runs MSVC Static Code Analysis)*
 *   `build_macos.sh` / `build_macos.cmd` *(Executes macOS Clang variations)*
 
-### Multi-DOS (`MS-DOS 1.25`, `MS-DOS 2.0`, `MS-DOS 4.00`, `FreeDOS`) OpenWatcom v2 CMake + CTest Matrix
+### Opt-In Multi-DOS (`MS-DOS 1.25`, `MS-DOS 2.0`, `MS-DOS 4.00`, `FreeDOS`) OpenWatcom v2 CMake + CTest Matrix
 
-You can cross-compile and execute full CTest suites inside genuine **Microsoft MS-DOS 1.25**, **MS-DOS 2.0**, **MS-DOS 4.00**, and **FreeDOS** virtual machines using **OpenWatcom v2** and the `bento/freedos`, `bento/msdos-1.25`, `bento/msdos-2.0`, and `bento/msdos-4.0` Vagrant boxes:
+MS-DOS testing is **strictly opt-in**: projects that do not pass `with: msdos_testing: true` incur zero MS-DOS CI jobs or local hook overhead.
+
+When opted in (`msdos_testing: true`), `c-cmake-ci.yml` fans out parallel `ubuntu-latest` jobs across **Microsoft MS-DOS 4.00**, **MS-DOS 2.00**, and **MS-DOS 1.25** (customizable via `msdos_versions`, including `freedos`), compiling and running CTest in both **16-bit Real Mode (`I86`)** and **32-bit Protected Mode (`I386` via `DOS32A.EXE`)** inside headless QEMU VMs built by `SamuelMarks/bento`:
 
 ```sh
-# Run the complete 10-target DOS matrix (FreeDOS I86 + I386, MS-DOS 4.0 I86, MS-DOS 2.0 I86, MS-DOS 1.25 I86)
-# across both c-str-span and c89stringutils:
-./run_dos_watcom_matrix.sh --os all --project c-str-span,c89stringutils
+# Vagrant-free headless QEMU mode (used in GitHub Actions and locally):
+./run_dos_watcom_matrix.sh --mode standalone --os msdos --arch I86,I386 --project ../c-str-span
 
-# Or target a specific DOS OS / project / architecture:
-./run_dos_watcom_matrix.sh --os msdos-1.25 --project c-str-span,c89stringutils --arch I86
-./run_dos_watcom_matrix.sh --os freedos --project c-str-span --arch I86,I386
+# Run the complete 8-target DOS matrix (FreeDOS + MS-DOS 4.0, 2.0, 1.25 across I86 + I386):
+./run_dos_watcom_matrix.sh --mode standalone --os all --arch I86,I386 --project c-str-span,c89stringutils
 
-# Direct Vagrant provisioning examples (FreeDOS 16-bit I86 & 32-bit I386 via DOS32A.EXE):
+# Replicate CI matrix locally (auto-detects `msdos_testing: true` in .github/workflows/ci.yml, or force with --msdos / --no-msdos):
+./replicate_gh_matrix.py --list --source ../c-str-span --msdos
+./replicate_gh_matrix.py --run 15 --source ../c-str-span --msdos
+
+# Pre-commit MS-DOS hooks (auto-skipped unless `msdos_testing: true` is in workflow YAML or MSDOS_TESTING=1):
+MSDOS_TESTING=1 python3 precommit_matrix.py build msdos
+MSDOS_TESTING=1 python3 precommit_matrix.py test msdos
+
+# Direct Vagrant provisioning examples (FreeDOS & MS-DOS 4.00, 2.0, 1.25 across I86 + I386):
 (cd vagrant/freedos && vagrant up)
 (cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I86 vagrant provision --provision-with cmake_ctest_example)
 (cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I386 vagrant provision --provision-with cmake_ctest_example)
-(cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c89stringutils DOS_TARGET_ARCH=I86 vagrant provision --provision-with cmake_ctest_example)
-(cd vagrant/freedos && CMAKE_PROJECT_DIR=../../../c89stringutils DOS_TARGET_ARCH=I386 vagrant provision --provision-with cmake_ctest_example)
 
-# Direct Vagrant provisioning examples (Microsoft MS-DOS 4.00, 2.0, and 1.25 in 16-bit Real Mode I86):
 (cd vagrant/msdos && vagrant up msdos_40 msdos_20 msdos_125)
-(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span vagrant provision msdos_40 --provision-with cmake_ctest_example)
-(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c89stringutils vagrant provision msdos_40 --provision-with cmake_ctest_example)
-(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span vagrant provision msdos_20 --provision-with cmake_ctest_example)
-(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c89stringutils vagrant provision msdos_20 --provision-with cmake_ctest_example)
-(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span vagrant provision msdos_125 --provision-with cmake_ctest_example)
-(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c89stringutils vagrant provision msdos_125 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I86 vagrant provision msdos_40 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I386 vagrant provision msdos_40 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I86 vagrant provision msdos_20 --provision-with cmake_ctest_example)
+(cd vagrant/msdos && CMAKE_PROJECT_DIR=../../../c-str-span DOS_TARGET_ARCH=I86 vagrant provision msdos_125 --provision-with cmake_ctest_example)
 ```
 
 ---
@@ -192,7 +215,10 @@ The magic of this reusable workflow lies in **cache variable injection**. For yo
 | CMake Variable | Possible Values | Description |
 | :--- | :--- | :--- |
 | `<PROJECT_NAME>_BUILD_TESTING`| `ON` | Automatically injected if `auto_test_flag` is true. The prefix is derived from the `project_name` input or the GitHub repository name (uppercased, hyphens replaced with underscores). |
-| `BUILD_SHARED_LIBS` | `ON`, `OFF` | Native CMake variable. Determines if `add_library` produces shared or static libraries. |
+| `<PROJECT_NAME>_TESTING` | `ON` | Also injected on opt-in MS-DOS / FreeDOS OpenWatcom builds when `auto_test_flag` is true. |
+| `CMAKE_SYSTEM_NAME` | `DOS` | Injected via the OpenWatcom DOS toolchain when `msdos_testing: true`. |
+| `CMAKE_SYSTEM_PROCESSOR` | `I86`, `I386` | Injected on MS-DOS / FreeDOS builds (`I86` for 16-bit Real Mode, `I386` for 32-bit Protected Mode). |
+| `BUILD_SHARED_LIBS` | `ON`, `OFF` | Native CMake variable. Determines if `add_library` produces shared or static libraries (`OFF` on DOS). |
 | `CMAKE_INTERPROCEDURAL_OPTIMIZATION`| `ON`, `OFF` | Native CMake variable for Link-Time Optimization (LTO). |
 | `CMAKE_MSVC_RUNTIME_LIBRARY` | `MultiThreaded...`| Native CMake variable. Toggles `/MT`, `/MD`, `/MTd`, `/MDd`. |
 | `CDD_CHARSET` | `UNICODE`, `ANSI` | Used for defining string widths (especially on Windows). |

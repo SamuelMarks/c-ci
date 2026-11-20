@@ -1,5 +1,4 @@
-"""
-Pre-commit matrix build script.
+"""Pre-commit matrix build script.
 
 This module provides a cross-platform matrix build tool that
 orchestrates pre-commit checks such as cppcheck, cmake builds,
@@ -20,8 +19,7 @@ for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]:
 
 
 def run_cmd(cmd, cwd=None, env=None, check=True):
-    """
-    Run a shell command using subprocess.run.
+    """Run a shell command using subprocess.run.
 
     Args:
         cmd (list): The command and its arguments.
@@ -55,8 +53,7 @@ def run_cmd(cmd, cwd=None, env=None, check=True):
 
 
 def is_tool(name):
-    """
-    Check whether a tool is available in the system PATH.
+    """Check whether a tool is available in the system PATH.
 
     Args:
         name (str): The name of the tool to check.
@@ -68,8 +65,7 @@ def is_tool(name):
 
 
 def has_gcc():
-    """
-    Check if the gcc compiler is available.
+    """Check if the gcc compiler is available.
 
     Returns:
         bool: True if gcc is available, False otherwise.
@@ -78,8 +74,7 @@ def has_gcc():
 
 
 def has_clang():
-    """
-    Check if the clang compiler is available.
+    """Check if the clang compiler is available.
 
     Returns:
         bool: True if clang is available, False otherwise.
@@ -88,8 +83,7 @@ def has_clang():
 
 
 def has_msvc():
-    """
-    Check if the MSVC compiler (cl.exe) is available on Windows.
+    """Check if the MSVC compiler (cl.exe) is available on Windows.
 
     Returns:
         bool: True if MSVC is available and OS is Windows, False otherwise.
@@ -100,8 +94,7 @@ def has_msvc():
 
 
 def has_msvc_2005_wine():
-    """
-    Check if MSVC 2005 via Wine is available.
+    """Check if MSVC 2005 via Wine is available.
 
     Returns:
         bool: True if MSVC 2005 via Wine is available, False otherwise.
@@ -116,8 +109,7 @@ def has_msvc_2005_wine():
 
 
 def has_msvc_2026_wine():
-    """
-    Check if MSVC 2026 via Wine is available.
+    """Check if MSVC 2026 via Wine is available.
 
     Returns:
         bool: True if MSVC 2026 via Wine is available, False otherwise.
@@ -141,8 +133,7 @@ def has_msvc_2026_wine():
 
 
 def has_mingw():
-    """
-    Check if MinGW gcc is available on Windows.
+    """Check if MinGW gcc is available on Windows.
 
     Returns:
         bool: True if MinGW gcc is available, False otherwise.
@@ -154,8 +145,7 @@ def has_mingw():
 
 
 def has_cygwin():
-    """
-    Check if Cygwin gcc is available on Windows.
+    """Check if Cygwin gcc is available on Windows.
 
     Returns:
         bool: True if Cygwin gcc is available, False otherwise.
@@ -164,6 +154,97 @@ def has_cygwin():
         res = subprocess.run(["gcc", "-v"], capture_output=True, text=True)
         return "cygwin" in res.stderr.lower()
     return False
+
+
+def resolve_c_ci_script(script_name):
+    """Locate a `c-ci` helper script across local, sibling, and standard checkout paths.
+
+    Args:
+        script_name (str): Filename of the `c-ci` script (e.g., `run_dos_watcom_matrix.sh`).
+
+    Returns:
+        str or None: Resolved path to `script_name` if found, otherwise None.
+    """
+    candidates = [script_name]
+    mod_file = globals().get("__file__")
+    if mod_file:
+        candidates.append(
+            os.path.join(os.path.dirname(os.path.abspath(mod_file)), script_name)
+        )
+    candidates.extend(
+        [
+            os.path.join("..", "c-ci", script_name),
+            os.path.expanduser(os.path.join("~", "repos", "c-ci", script_name)),
+        ]
+    )
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def is_msdos_opted_in(repo_dir="."):
+    """Determine whether the repository in `repo_dir` explicitly opts into MS-DOS testing.
+
+    Checks `MSDOS_TESTING` in the environment first, then inspects `.github/workflows/*.yml`
+    and `.github/workflows/*.yaml` for `msdos_testing: true` (using stdlib regex only).
+
+    Args:
+        repo_dir (str, optional): Root directory of the consuming project. Defaults to ".".
+
+    Returns:
+        bool: True if MS-DOS testing is explicitly opted in, False otherwise.
+    """
+    env_val = os.environ.get("MSDOS_TESTING", "").strip().lower()
+    if env_val in ("1", "true", "yes", "on"):
+        return True
+    if env_val in ("0", "false", "no", "off"):
+        return False
+
+    wf_dir = os.path.join(repo_dir, ".github", "workflows")
+    if not os.path.isdir(wf_dir):
+        return False
+
+    pattern = re.compile(
+        r"^\s*msdos_testing\s*:\s*(?:true|'true'|\"true\")\s*(?:#.*)?$",
+        re.IGNORECASE,
+    )
+    for fname in sorted(os.listdir(wf_dir)):
+        if not fname.endswith((".yml", ".yaml")):
+            continue
+        fpath = os.path.join(wf_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if pattern.match(line):
+                    return True
+    return False
+
+
+def has_msdos_watcom():
+    """Check whether host prerequisites for standalone OpenWatcom + QEMU MS-DOS testing exist.
+
+    Returns:
+        bool: True if POSIX `sh`, `ruby`, `cmake`, QEMU x86, `c-ci` DOS scripts, and `bento` exist.
+    """
+    if not (is_tool("sh") and is_tool("ruby") and is_tool("cmake")):
+        return False
+    if not (is_tool("qemu-system-i386") or is_tool("qemu-system-x86_64")):
+        return False
+    matrix_sh = resolve_c_ci_script("run_dos_watcom_matrix.sh")
+    if not matrix_sh:
+        return False
+    bento_candidates = [
+        os.environ.get("BENTO_DIR", ""),
+        os.path.join("..", "bento"),
+        os.path.join(os.path.dirname(os.path.abspath(matrix_sh)), "..", "bento"),
+        os.path.expanduser(os.path.join("~", "repos", "bento")),
+    ]
+    return any(
+        cand and os.path.isfile(os.path.join(cand, "msdos-builder.sh"))
+        for cand in bento_candidates
+    )
 
 
 def main():
@@ -327,6 +408,19 @@ def main():
                 env=env,
             )
             run_cmd(["cmake", "--build", "."], cwd=build_dir, env=env)
+        elif toolchain == "msdos":
+            if not is_msdos_opted_in("."):
+                print(
+                    "MS-DOS testing not opted in (set msdos_testing: true in workflow or MSDOS_TESTING=1). Skipping."
+                )
+                sys.exit(0)
+            build_sh = resolve_c_ci_script("build_dos_watcom.sh")
+            if build_sh and is_tool("sh") and is_tool("cmake"):
+                run_cmd(["sh", build_sh])
+            else:
+                print(
+                    "OpenWatcom DOS build script or prerequisites not found on this host. Skipping."
+                )
         else:
             print(
                 f"Toolchain {toolchain} not found or not supported on this OS. Skipping build."
@@ -334,6 +428,36 @@ def main():
         sys.exit(0)
 
     elif job == "test":
+        if toolchain == "msdos":
+            if not is_msdos_opted_in("."):
+                print(
+                    "MS-DOS testing not opted in (set msdos_testing: true in workflow or MSDOS_TESTING=1). Skipping."
+                )
+                sys.exit(0)
+            if not has_msdos_watcom():
+                print(
+                    "MS-DOS QEMU/Bento/OpenWatcom prerequisites not available on this host. Skipping."
+                )
+                sys.exit(0)
+            matrix_sh = resolve_c_ci_script("run_dos_watcom_matrix.sh")
+            os_targets = os.environ.get("MSDOS_VERSIONS", "msdos")
+            arch_targets = os.environ.get("MSDOS_ARCHS", "I86,I386")
+            run_cmd(
+                [
+                    "sh",
+                    matrix_sh,
+                    "--mode",
+                    "standalone",
+                    "--os",
+                    os_targets,
+                    "--arch",
+                    arch_targets,
+                    "--project",
+                    ".",
+                ]
+            )
+            sys.exit(0)
+
         build_dir = f"build_{toolchain}"
         if not os.path.exists(build_dir):
             print(f"Build directory {build_dir} not found. Skipping test.")
@@ -529,8 +653,7 @@ def main():
                     test_cov = float(match.group(1))
 
         def get_color(pct):
-            """
-            Determine the color for the badge based on percentage.
+            """Determine the color for the badge based on percentage.
 
             Args:
                 pct (float): The coverage percentage.

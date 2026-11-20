@@ -1,14 +1,15 @@
 @echo off
 REM @file run_dos_watcom_matrix.cmd
-REM @brief Windows batch wrapper for the OpenWatcom v2 Multi-DOS (FreeDOS, MS-DOS 4.0, 2.0, 1.25) CMake + CTest matrix.
+REM @brief Windows batch wrapper for the OpenWatcom v2 Multi-DOS (MS-DOS 4.0, 2.0, 1.25, FreeDOS) CMake + CTest matrix.
+REM @description
+REM   Forwards all CLI options (--os, --project, --arch, --mode, --bento-dir)
+REM   to run_dos_watcom_matrix.sh via POSIX sh (Git for Windows / MSYS2).
+REM @param %* Optional matrix CLI flags forwarded directly to run_dos_watcom_matrix.sh.
 setlocal
-
-set "SCRIPT_DIR=%~dp0"
-if "%SCRIPT_DIR:~-1%"=="\\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 
 where sh >nul 2>nul
 if %ERRORLEVEL% equ 0 (
-    sh "%SCRIPT_DIR%\\run_dos_watcom_matrix.sh" %*
+    sh "%~dp0run_dos_watcom_matrix.sh" %*
     exit /b %ERRORLEVEL%
 )
 

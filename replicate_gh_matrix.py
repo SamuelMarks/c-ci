@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""
-Replicate GitHub Actions matrix runs locally.
+"""Replicate GitHub Actions matrix runs locally.
 
 This script parses a GitHub Actions workflow YAML file to extract the matrix of jobs,
-and allows running specific MSVC, Apple Clang, Linux GCC/Clang, MinGW, Cygwin, or
-WebAssembly Emscripten jobs locally to replicate CI behavior without needing to push to GitHub.
+and allows running specific MSVC, Apple Clang, Linux GCC/Clang, MinGW, Cygwin,
+WebAssembly Emscripten, or opt-in MS-DOS (OpenWatcom v2 + Bento/QEMU) jobs locally
+to replicate CI behavior without needing to push to GitHub.
 
 It handles cross-platform execution intelligently:
 - Runs macOS jobs natively on macOS.
@@ -13,56 +13,174 @@ It handles cross-platform execution intelligently:
   via Docker on non-Linux systems, or via WSL (Windows Subsystem for Linux) on Windows.
 - Runs WebAssembly (Emscripten) jobs via Docker using emscripten/emsdk.
 - Runs MinGW cross-compilation jobs via Docker or native tools.
+- Runs MS-DOS (4.00, 2.00, 1.25) OpenWatcom v2 jobs when opted in (`msdos_testing: true` or `--msdos`).
 - Supports standalone workflow jobs like memory-check (ASAN / Valgrind).
 """
 
+import json
 import os
 import sys
 import yaml
 import shutil
 import argparse
 import subprocess
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 
-def load_matrix(yaml_path: str) -> List[Dict[str, Any]]:
+def _normalize_msdos_jobs(with_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Construct parallel MS-DOS matrix job definitions from caller `with` inputs.
+
+    Args:
+        with_cfg (Dict[str, Any]): Dictionary of reusable workflow `with` inputs.
+
+    Returns:
+        List[Dict[str, Any]]: Normalized MS-DOS matrix job dictionaries.
     """
-    Load the GitHub Actions workflow YAML and extract matrix jobs.
+    raw_versions = with_cfg.get("msdos_versions", "4.0,2.0,1.25")
+    if isinstance(raw_versions, list):
+        version_items = [str(x).strip() for x in raw_versions if str(x).strip()]
+    else:
+        ver_str = str(raw_versions).strip() or "4.0,2.0,1.25"
+        if ver_str.startswith("["):
+            version_items = [
+                str(x).strip() for x in json.loads(ver_str) if str(x).strip()
+            ]
+        elif ver_str == "all":
+            version_items = ["freedos", "4.0", "2.0", "1.25"]
+        elif ver_str == "msdos":
+            version_items = ["4.0", "2.0", "1.25"]
+        else:
+            version_items = [x.strip() for x in ver_str.split(",") if x.strip()]
+
+    raw_archs = with_cfg.get("msdos_archs", "I86,I386")
+    if isinstance(raw_archs, list):
+        arch_items = [str(x).strip().upper() for x in raw_archs if str(x).strip()]
+    else:
+        arch_str = str(raw_archs).strip() or "I86,I386"
+        if arch_str.startswith("["):
+            arch_items = [
+                str(x).strip().upper() for x in json.loads(arch_str) if str(x).strip()
+            ]
+        elif arch_str.lower() == "all":
+            arch_items = ["I86", "I386"]
+        else:
+            arch_items = [x.strip().upper() for x in arch_str.split(",") if x.strip()]
+
+    archs_csv = ",".join(arch_items)
+    canonical = {
+        "4.0": ("msdos-4.0", "MS-DOS 4.00"),
+        "4.00": ("msdos-4.0", "MS-DOS 4.00"),
+        "msdos-4.0": ("msdos-4.0", "MS-DOS 4.00"),
+        "msdos-4.00": ("msdos-4.0", "MS-DOS 4.00"),
+        "2.0": ("msdos-2.0", "MS-DOS 2.00"),
+        "2.00": ("msdos-2.0", "MS-DOS 2.00"),
+        "msdos-2.0": ("msdos-2.0", "MS-DOS 2.00"),
+        "msdos-2.00": ("msdos-2.0", "MS-DOS 2.00"),
+        "1.25": ("msdos-1.25", "MS-DOS 1.25"),
+        "msdos-1.25": ("msdos-1.25", "MS-DOS 1.25"),
+        "freedos": ("freedos", "FreeDOS 1.3"),
+        "freedos-1.3": ("freedos", "FreeDOS 1.3"),
+    }
+
+    msdos_jobs: List[Dict[str, Any]] = []
+    for item in version_items:
+        key = item.lower()
+        if key not in canonical:
+            raise ValueError(f"Unsupported msdos_versions entry: {item}")
+        os_target, label = canonical[key]
+        msdos_jobs.append(
+            {
+                "name": f"{label} | OpenWatcom v2 | Static Lib | ANSI | ({archs_csv})",
+                "os": "ubuntu-latest",
+                "compiler": "openwatcom_msdos",
+                "os_target": os_target,
+                "archs": archs_csv,
+                "build_type": str(with_cfg.get("build_type", "Debug")),
+                "project_name": str(with_cfg.get("project_name", "")),
+                "auto_test_flag": bool(with_cfg.get("auto_test_flag", True)),
+                "cmake_configure_flags": str(with_cfg.get("cmake_configure_flags", "")),
+                "msdos_cmake_configure_flags": str(
+                    with_cfg.get("msdos_cmake_configure_flags", "")
+                ),
+                "cmake_build_flags": str(with_cfg.get("cmake_build_flags", "")),
+                "disable_env_inheritance": bool(
+                    with_cfg.get("disable_env_inheritance", False)
+                ),
+                "bento_repo": str(with_cfg.get("bento_repo", "SamuelMarks/bento")),
+                "bento_ref": str(with_cfg.get("bento_ref", "multi-os-qemu-aarch64")),
+            }
+        )
+    return msdos_jobs
+
+
+def _parse_bool_flag(value: Any, default: bool = False) -> bool:
+    """Coerce a YAML boolean or string representation into a Python bool.
+
+    Args:
+        value (Any): Raw YAML input value.
+        default (bool): Fallback boolean when `value` is None. Defaults to False.
+
+    Returns:
+        bool: Parsed boolean value.
+    """
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def load_matrix(
+    yaml_path: str, enable_msdos: Optional[bool] = None
+) -> List[Dict[str, Any]]:
+    """Load the GitHub Actions workflow YAML and extract matrix jobs.
 
     If yaml_path is a calling workflow (e.g., ci.yml) that invokes c-cmake-ci.yml,
-    it resolves c-cmake-ci.yml and adds both the reusable matrix jobs and any
-    standalone jobs (like memory-check).
+    it resolves c-cmake-ci.yml and adds both the reusable matrix jobs, opt-in MS-DOS
+    jobs (only when `msdos_testing: true` or `enable_msdos=True`), and any standalone
+    jobs (like memory-check).
 
     Args:
         yaml_path (str): The file path to the GitHub Actions workflow YAML file.
+        enable_msdos (Optional[bool]): Optional CLI override (`True` forces MS-DOS jobs on,
+            `False` forces MS-DOS jobs off, `None` respects workflow `msdos_testing`).
 
     Returns:
         List[Dict[str, Any]]: A list of dictionaries representing jobs to run.
     """
-    with open(yaml_path, "r") as f:
-        workflow = yaml.safe_load(f)
+    with open(yaml_path, "r", encoding="utf-8") as f:
+        workflow = yaml.safe_load(f) or {}
 
     jobs_dict = workflow.get("jobs", {})
     supported_jobs: List[Dict[str, Any]] = []
+    caller_with: Dict[str, Any] = {}
+    for _job_id, job_data in jobs_dict.items():
+        if isinstance(job_data, dict) and isinstance(job_data.get("with"), dict):
+            caller_with.update(job_data["with"])
 
     # Check if yaml_path is directly c-cmake-ci.yml
     if "build-and-test" in jobs_dict:
-        matrix_includes = (
-            jobs_dict["build-and-test"]
-            .get("strategy", {})
-            .get("matrix", {})
-            .get("include", [])
-        )
+        matrix_includes = [
+            dict(item)
+            for item in (
+                jobs_dict["build-and-test"]
+                .get("strategy", {})
+                .get("matrix", {})
+                .get("include", [])
+            )
+        ]
         supported_jobs.extend(matrix_includes)
-        extra_cmake_flags = ""
-        for job_id, job_data in jobs_dict.items():
-            if isinstance(job_data, dict) and "with" in job_data:
-                extra_cmake_flags = job_data["with"].get("cmake_configure_flags", "")
-                if extra_cmake_flags:
-                    break
+        extra_cmake_flags = str(caller_with.get("cmake_configure_flags", ""))
         if extra_cmake_flags:
             for job in supported_jobs:
                 job["cmake_configure_flags"] = extra_cmake_flags
+        should_msdos = (
+            enable_msdos
+            if enable_msdos is not None
+            else _parse_bool_flag(caller_with.get("msdos_testing"), default=False)
+        )
+        if should_msdos:
+            supported_jobs.extend(_normalize_msdos_jobs(caller_with))
         return supported_jobs
 
     # Otherwise, it might be a caller workflow (e.g., .github/workflows/ci.yml)
@@ -80,16 +198,32 @@ def load_matrix(yaml_path: str) -> List[Dict[str, Any]]:
             break
 
     if shared_ci_path:
-        with open(shared_ci_path, "r") as f:
-            shared_wf = yaml.safe_load(f)
-        matrix_includes = (
-            shared_wf.get("jobs", {})
-            .get("build-and-test", {})
-            .get("strategy", {})
-            .get("matrix", {})
-            .get("include", [])
-        )
+        with open(shared_ci_path, "r", encoding="utf-8") as f:
+            shared_wf = yaml.safe_load(f) or {}
+        matrix_includes = [
+            dict(item)
+            for item in (
+                shared_wf.get("jobs", {})
+                .get("build-and-test", {})
+                .get("strategy", {})
+                .get("matrix", {})
+                .get("include", [])
+            )
+        ]
         supported_jobs.extend(matrix_includes)
+
+    extra_cmake_flags = str(caller_with.get("cmake_configure_flags", ""))
+    if extra_cmake_flags:
+        for job in supported_jobs:
+            job["cmake_configure_flags"] = extra_cmake_flags
+
+    should_msdos = (
+        enable_msdos
+        if enable_msdos is not None
+        else _parse_bool_flag(caller_with.get("msdos_testing"), default=False)
+    )
+    if should_msdos:
+        supported_jobs.extend(_normalize_msdos_jobs(caller_with))
 
     # Also detect standalone jobs like memory-check
     for job_id, job_data in jobs_dict.items():
@@ -114,15 +248,6 @@ def load_matrix(yaml_path: str) -> List[Dict[str, Any]]:
                 }
             )
 
-    extra_cmake_flags = ""
-    for job_id, job_data in jobs_dict.items():
-        if isinstance(job_data, dict) and "with" in job_data:
-            extra_cmake_flags = job_data["with"].get("cmake_configure_flags", "")
-            if extra_cmake_flags:
-                break
-    if extra_cmake_flags:
-        for job in supported_jobs:
-            job["cmake_configure_flags"] = extra_cmake_flags
     return supported_jobs
 
 
@@ -133,7 +258,7 @@ def print_jobs(jobs: List[Dict[str, Any]]) -> None:
         jobs (List[Dict[str, Any]]): A list of dictionaries containing job configurations.
     """
     print(
-        "Available Matrix Jobs (MSVC, AppleClang, Linux GCC/Clang, MinGW, Cygwin, WebAssembly):"
+        "Available Matrix Jobs (MSVC, AppleClang, Linux GCC/Clang, MinGW, Cygwin, WebAssembly, Opt-in MS-DOS):"
     )
     print("-" * 70)
     for i, job in enumerate(jobs):
@@ -668,6 +793,171 @@ def _run_linux_in_wsl(job: Dict[str, Any], source_dir: str) -> None:
         print("\nAll tests passed successfully in WSL!")
 
 
+def _resolve_bento_checkout(source_dir: str, c_ci_dir: str) -> Optional[str]:
+    """Locate a local `bento` repository checkout containing `msdos-builder.sh`.
+
+    Args:
+        source_dir (str): Path to the C project source directory.
+        c_ci_dir (str): Path to the `c-ci` repository directory.
+
+    Returns:
+        Optional[str]: Absolute path to the `bento` directory if found, else None.
+    """
+    abs_src = os.path.abspath(source_dir)
+    candidates = [
+        os.environ.get("BENTO_DIR", ""),
+        os.path.join(os.path.dirname(c_ci_dir), "bento"),
+        os.path.join(os.path.dirname(abs_src), "bento"),
+        os.path.expanduser("~/repos/bento"),
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(os.path.join(cand, "msdos-builder.sh")):
+            return os.path.abspath(cand)
+    return None
+
+
+def _run_msdos_job(job: Dict[str, Any], source_dir: str) -> None:
+    """Execute an OpenWatcom v2 + Bento/QEMU MS-DOS job natively or via Docker.
+
+    Args:
+        job (Dict[str, Any]): Normalized MS-DOS job dictionary.
+        source_dir (str): Path to the CMake project source directory.
+    """
+    print(f"Replicating MS-DOS Job: {job.get('name')}")
+    c_ci_dir = os.path.dirname(os.path.abspath(__file__))
+    matrix_script = os.path.join(c_ci_dir, "run_dos_watcom_matrix.sh")
+    if not os.path.isfile(matrix_script):
+        alt_c_ci = os.path.expanduser("~/repos/c-ci")
+        if os.path.isfile(os.path.join(alt_c_ci, "run_dos_watcom_matrix.sh")):
+            c_ci_dir = alt_c_ci
+            matrix_script = os.path.join(alt_c_ci, "run_dos_watcom_matrix.sh")
+        else:
+            print("Error: Could not locate run_dos_watcom_matrix.sh")
+            sys.exit(1)
+
+    os_target = str(job.get("os_target", "msdos-4.0"))
+    archs = str(job.get("archs", "I86,I386"))
+    bento_dir = _resolve_bento_checkout(source_dir, c_ci_dir)
+    abs_source = os.path.abspath(source_dir)
+
+    has_qemu = bool(
+        shutil.which("qemu-system-i386") or shutil.which("qemu-system-x86_64")
+    )
+    has_host_disk_tools = (
+        sys.platform == "darwin" and bool(shutil.which("hdiutil"))
+    ) or (bool(shutil.which("mcopy")) and bool(shutil.which("nasm")))
+    can_run_natively = (
+        bool(bento_dir)
+        and has_qemu
+        and has_host_disk_tools
+        and bool(shutil.which("sh"))
+        and bool(shutil.which("ruby"))
+        and bool(shutil.which("cmake"))
+    )
+
+    if can_run_natively and bento_dir is not None:
+        env = os.environ.copy()
+        env["DOS_BUILD_TYPE"] = str(job.get("build_type", "Debug"))
+        env["DOS_PROJECT_NAME"] = str(job.get("project_name", ""))
+        env["DOS_AUTO_TEST_FLAG"] = (
+            "true" if job.get("auto_test_flag", True) else "false"
+        )
+        env["DOS_CMAKE_CONFIGURE_FLAGS"] = str(job.get("cmake_configure_flags", ""))
+        env["DOS_MSDOS_CMAKE_CONFIGURE_FLAGS"] = str(
+            job.get("msdos_cmake_configure_flags", "")
+        )
+        env["DOS_CMAKE_BUILD_FLAGS"] = str(job.get("cmake_build_flags", ""))
+        env["DOS_DISABLE_ENV_INHERITANCE"] = (
+            "true" if job.get("disable_env_inheritance", False) else "false"
+        )
+
+        cmd = [
+            "sh",
+            matrix_script,
+            "--mode",
+            "standalone",
+            "--os",
+            os_target,
+            "--arch",
+            archs,
+            "--bento-dir",
+            bento_dir,
+            "--project",
+            abs_source,
+        ]
+        print(f"\n> Executing MS-DOS standalone runner:\n{' '.join(cmd)}")
+        res = subprocess.run(cmd, env=env, check=False)
+        if res.returncode != 0:
+            print("\nMS-DOS execution failed!")
+            sys.exit(res.returncode)
+        print("\nAll MS-DOS tests passed successfully!")
+        return
+
+    if shutil.which("docker"):
+        docker_check = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if docker_check.returncode == 0:
+            bento_repo = str(job.get("bento_repo", "SamuelMarks/bento"))
+            bento_ref = str(job.get("bento_ref", "multi-os-qemu-aarch64"))
+            mounts = [
+                "-v",
+                f"{abs_source}:/workspace",
+                "-v",
+                f"{c_ci_dir}:/c-ci",
+            ]
+            if bento_dir:
+                mounts.extend(["-v", f"{bento_dir}:/bento"])
+                bento_setup = "true"
+            else:
+                bento_setup = (
+                    f"git clone --depth 1 --branch {bento_ref} "
+                    f"https://github.com/{bento_repo}.git /bento"
+                )
+
+            docker_script = (
+                "apt-get update -yqq && "
+                "apt-get install -yqq --no-install-recommends "
+                "qemu-system-x86 qemu-utils mtools dosfstools nasm unzip xz-utils "
+                "ruby cmake curl ca-certificates git && "
+                f"{bento_setup} && "
+                f"sh /c-ci/run_dos_watcom_matrix.sh --mode standalone "
+                f"--os {os_target} --arch {archs} --bento-dir /bento --project /workspace"
+            )
+            docker_cmd = (
+                ["docker", "run", "--rm"]
+                + mounts
+                + [
+                    "-e",
+                    f"DOS_BUILD_TYPE={job.get('build_type', 'Debug')}",
+                    "-e",
+                    f"DOS_CMAKE_CONFIGURE_FLAGS={job.get('cmake_configure_flags', '')}",
+                    "-e",
+                    f"DOS_MSDOS_CMAKE_CONFIGURE_FLAGS={job.get('msdos_cmake_configure_flags', '')}",
+                    "ubuntu:24.04",
+                    "sh",
+                    "-c",
+                    docker_script,
+                ]
+            )
+            print(f"\n> Executing MS-DOS Docker command:\n{' '.join(docker_cmd)}")
+            res = subprocess.run(docker_cmd, check=False)
+            if res.returncode != 0:
+                print("\nMS-DOS Docker execution failed!")
+                sys.exit(res.returncode)
+            print("\nAll MS-DOS tests passed successfully in Docker!")
+            return
+
+    print(
+        "Error: MS-DOS replication requires either native QEMU+Ruby+CMake+bento "
+        "(plus hdiutil on macOS or mtools+nasm on Linux/Windows) or a running Docker daemon."
+    )
+    sys.exit(1)
+
+
 def run_job(
     job: Dict[str, Any],
     source_dir: str,
@@ -691,6 +981,10 @@ def run_job(
 
     if compiler == "emscripten":
         _run_emscripten_in_docker(job, source_dir)
+        return
+
+    if compiler == "openwatcom_msdos":
+        _run_msdos_job(job, source_dir)
         return
 
     host_os = sys.platform
@@ -1010,9 +1304,7 @@ def run_job(
 
 
 def main() -> None:
-    """
-    Main entry point for the replication script.
-    """
+    """Main entry point for the replication script."""
     parser = argparse.ArgumentParser(
         description="Replicate GitHub Actions matrix runs locally"
     )
@@ -1041,6 +1333,17 @@ def main() -> None:
         action="store_true",
         help="Skip running Valgrind memcheck on Linux jobs",
     )
+    msdos_group = parser.add_mutually_exclusive_group()
+    msdos_group.add_argument(
+        "--msdos",
+        action="store_true",
+        help="Force-enable opt-in MS-DOS jobs even if msdos_testing is not set in YAML",
+    )
+    msdos_group.add_argument(
+        "--no-msdos",
+        action="store_true",
+        help="Skip MS-DOS jobs even if msdos_testing: true is set in YAML",
+    )
 
     args = parser.parse_args()
 
@@ -1057,7 +1360,13 @@ def main() -> None:
         print(f"Error: Workflow YAML not found at {args.yaml}")
         sys.exit(1)
 
-    jobs = load_matrix(args.yaml)
+    enable_msdos: Optional[bool] = None
+    if args.msdos:
+        enable_msdos = True
+    elif args.no_msdos:
+        enable_msdos = False
+
+    jobs = load_matrix(args.yaml, enable_msdos=enable_msdos)
     if not jobs:
         print("No jobs found in the matrix.")
         sys.exit(0)

@@ -1,3 +1,10 @@
+# @file .github/workflows/example-caller.yml
+# @brief Example caller workflow demonstrating how downstream C projects invoke `c-cmake-ci.yml`.
+# @description
+#   Shows standard configuration flags alongside the strictly opt-in MS-DOS
+#   testing inputs (`msdos_testing`, `msdos_versions`, `msdos_archs`, and
+#   `msdos_cmake_configure_flags`).
+
 name: Self-Test Caller
 
 on:
@@ -16,6 +23,12 @@ jobs:
       cmake_configure_flags: '-DBUILD_TESTING=ON'
       disable_env_inheritance: true
       run_valgrind: true
+      # Opt-in only: set `msdos_testing: true` in projects that support MS-DOS
+      msdos_testing: false
+      # Optional MS-DOS overrides when `msdos_testing: true`:
+      # msdos_versions: '4.0,2.0,1.25'
+      # msdos_archs: 'I86,I386'
+      # msdos_cmake_configure_flags: ''
       # Example of passing arbitrary environment variables
       env_vars: ${{ toJson(env) }}
     env:
