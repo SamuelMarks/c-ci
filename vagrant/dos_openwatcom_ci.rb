@@ -1600,6 +1600,61 @@ REAL_WCL16 = #{real_wcl16.inspect}
   end
 
   #
+  # Executes a Stage 1 headless QEMU build process with a bounded wall-clock
+  # timeout, terminating the process on expiration and surfacing the tail of
+  # `log_path` when the guest fails or times out.
+  #
+  # @param [Array<String>] qemu_args Full QEMU command and argument vector.
+  # @param [String] log_path Path to the Stage 1 COM1 serial log file.
+  # @param [Integer] timeout_sec Maximum seconds to wait for clean guest shutdown.
+  # @param [String] label Human-readable stage description for error messages.
+  # @return [Boolean] True when QEMU exits with status 0 within `timeout_sec`.
+  #
+  def run_qemu_stage1_with_timeout!(qemu_args, log_path:, timeout_sec: 900, label: "Stage 1 QEMU")
+    FileUtils.mkdir_p(File.dirname(log_path))
+    FileUtils.rm_f(log_path)
+    pid = Process.spawn(*qemu_args)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout_sec.to_f
+    status = nil
+
+    loop do
+      waited_pid, st = Process.waitpid2(pid, Process::WNOHANG)
+      if waited_pid
+        status = st
+        break
+      end
+
+      if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+        begin
+          Process.kill("TERM", pid)
+          20.times do
+            sleep(0.05)
+            wp, _ = Process.waitpid2(pid, Process::WNOHANG)
+            break if wp
+          end
+          Process.kill("KILL", pid)
+        rescue Errno::ESRCH, Errno::EPERM, Errno::ECHILD
+          nil
+        end
+        begin
+          Process.waitpid(pid)
+        rescue Errno::ECHILD
+          nil
+        end
+        tail = File.exist?(log_path) ? File.binread(log_path).lines.last(40).join : "(no serial log output)"
+        raise "#{label} timed out after #{timeout_sec}s (log: #{log_path}):\n#{tail}"
+      end
+
+      sleep(0.25)
+    end
+
+    return true if status&.success?
+
+    tail = File.exist?(log_path) ? File.binread(log_path).lines.last(40).join : "(no serial log output)"
+    raise "#{label} failed with exit status #{status&.exitstatus || 'unknown'} (log: #{log_path}):\n#{tail}"
+  end
+
+  #
   # Prepares the Stage 1 FreeDOS bootstrap `C:` disk (`builds/msdos4_host_c.img`)
   # on non-Darwin hosts using `mtools` so headless QEMU can run 16-bit `MASM`/`CL`/`NMAKE`
   # and power off cleanly via `SHUTDOWN.COM`.
@@ -1612,7 +1667,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
     iso_dir     = File.join(builds_dir, "iso")
     scripts_dir = File.join(bento_root, "packer_templates", "scripts", "msdos")
     host_c      = File.join(builds_dir, "msdos4_host_c.img")
-    marker      = File.join(builds_dir, ".msdos4_host_c_mtools_ready")
+    marker      = File.join(builds_dir, ".msdos4_host_c_mtools_v2_ready")
 
     return host_c if File.exist?(host_c) && File.exist?(marker)
 
@@ -1641,21 +1696,27 @@ REAL_WCL16 = #{real_wcl16.inspect}
 
     Dir.mktmpdir("msdos4-hc-stage-") do |hc_stage|
       FileUtils.cp(File.join(scripts_dir, "SHUTDOWN.COM"), File.join(hc_stage, "SHUTDOWN.COM"))
-      write_dos_crlf_file!(File.join(hc_stage, "FDCONFIG.SYS"), <<~CFG)
-        !COUNTRY=001,858,C:\\FDOS\\BIN\\COUNTRY.SYS
-        !LASTDRIVE=Z
-        !BUFFERS=40
-        !FILES=99
-        DOS=HIGH
-        SHELLHIGH=C:\\FDOS\\BIN\\COMMAND.COM C:\\FDOS\\BIN /E:2048 /P=C:\\FDAUTO.BAT
+      FileUtils.cp(File.join(scripts_dir, "SERINIT.COM"), File.join(hc_stage, "SERINIT.COM"))
+      fdconfig = <<~CFG
+        FILES=99
+        BUFFERS=40
+        LASTDRIVE=Z
+        SHELL=C:\\COMMAND.COM C:\\ /E:2048 /P=C:\\FDAUTO.BAT
       CFG
+      write_dos_crlf_file!(File.join(hc_stage, "FDCONFIG.SYS"), fdconfig)
+      write_dos_crlf_file!(File.join(hc_stage, "CONFIG.SYS"), fdconfig)
       fdauto = <<~BAT
         @ECHO OFF
-        SET DOSDIR=C:\\FDOS
-        SET PATH=D:\\SRC\\TOOLS;C:\\FDOS\\BIN;C:\\
+        C:\\SERINIT.COM
+        CTTY COM1
+        ECHO ===STAGE1_START===
+        SET COMSPEC=C:\\COMMAND.COM
+        SET DOSDIR=C:\\FREEDOS
+        SET PATH=D:\\SRC\\TOOLS;C:\\FREEDOS\\BIN;C:\\
         SET TEMP=C:\\TEMP
-        IF NOT EXIST C:\\TEMP MKDIR C:\\TEMP
+        IF NOT EXIST C:\\TEMP\\NUL MKDIR C:\\TEMP
         IF EXIST D:\\BUILD40.BAT CALL D:\\BUILD40.BAT
+        ECHO ===STAGE1_DONE===
         C:\\SHUTDOWN.COM
       BAT
       write_dos_crlf_file!(File.join(hc_stage, "FDAUTO.BAT"), fdauto)
@@ -1699,7 +1760,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
       src_dst = File.join(d_stage, "SRC")
       FileUtils.mkdir_p([src_dst, File.join(d_stage, "OUT40")])
 
-      %w[MESSAGES MAPPER BOOT BIOS DOS INC H LIB CMD DEV SELECT MEMM TOOLS].each do |sub|
+      %w[MESSAGES BOOT BIOS DOS INC H LIB TOOLS CMD/COMMAND CMD/FDISK].each do |sub|
         s_dir = File.join(upstream, sub)
         next unless File.directory?(s_dir)
 
@@ -1713,7 +1774,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
             FileUtils.mkdir_p(File.dirname(full_dst))
             base_low = File.basename(full_src).downcase
             ext_low  = File.extname(base_low)
-            if sub != "TOOLS" && (text_ext.include?(ext_low) || %w[makefile locscr].include?(base_low))
+            if text_ext.include?(ext_low) || %w[makefile locscr].include?(base_low)
               write_dos_crlf_file!(full_dst, File.binread(full_src))
             else
               FileUtils.cp(full_src, full_dst)
@@ -1732,7 +1793,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
         SET LIB=%BAKROOT%\\SRC\\TOOLS\\BLD\\LIB
         SET INIT=%BAKROOT%\\SRC\\TOOLS
         SET INCLUDE=%BAKROOT%\\SRC\\TOOLS\\BLD\\INC
-        SET PATH=%BAKROOT%\\SRC\\TOOLS;C:\\FDOS\\BIN;C:\\
+        SET PATH=%BAKROOT%\\SRC\\TOOLS;C:\\FREEDOS\\BIN;C:\\
       SETENV
 
       write_dos_crlf_file!(File.join(d_stage, "BUILD40.BAT"), <<~BLD40)
@@ -1741,28 +1802,70 @@ REAL_WCL16 = #{real_wcl16.inspect}
         CD \\SRC
         SET BAKROOT=D:
         CALL SETENV.BAT
+        ECHO [1/7] MESSAGES
         CD \\SRC\\MESSAGES
-        NMAKE
-        CD \\SRC\\MAPPER
-        NMAKE
-        CD \\SRC\\INC
-        NMAKE
+        ATTRIB -R USA-MS.MSG
+        BUILDIDX USA-MS.MSG
+        ATTRIB +R USA-MS.MSG
+        ECHO [2/7] BOOT
         CD \\SRC\\BOOT
-        NMAKE
+        NOSRVBLD BOOT.SKL ..\\MESSAGES\\USA-MS.MSG
+        MASM -Mx -t -I. -I..\\INC -I..\\DOS MSBOOT.ASM,MSBOOT.OBJ;
+        LINK MSBOOT;
+        EXE2BIN MSBOOT.EXE MSBOOT.BIN
+        DBOF MSBOOT.BIN BOOT.INC 7C00 200
+        COPY /Y BOOT.INC ..\\INC\\BOOT.INC
+        ECHO [3/7] BIOS
         CD \\SRC\\BIOS
-        NMAKE
+        NOSRVBLD MSBIO.SKL ..\\MESSAGES\\USA-MS.MSG
+        FOR %%F IN (MSLOAD MSBIO1 MSCON MSAUX MSLPT) DO MASM -Mx -t -I. -I..\\INC -I..\\DOS %%F.ASM,%%F.OBJ;
+        FOR %%F IN (MSCLOCK MSDISK MSBIO2 MSINIT MSHARD) DO MASM -Mx -t -I. -I..\\INC -I..\\DOS %%F.ASM,%%F.OBJ;
+        FOR %%F IN (SYSINIT1 SYSCONF SYSINIT2 SYSIMES) DO MASM -Mx -t -I. -I..\\INC -I..\\DOS %%F.ASM,%%F.OBJ;
+        LINK MSLOAD.OBJ,MSLOAD,,;
+        EXE2BIN MSLOAD.EXE MSLOAD.COM
+        LINK @MSBIO.LNK
+        EXE2BIN MSBIO.EXE MSBIO.BIN <LOCSCR
+        COPY /Y /B MSLOAD.COM+MSBIO.BIN IO.SYS
+        ECHO [4/7] DOS+INC
         CD \\SRC\\DOS
-        NMAKE
+        NOSRVBLD MSDOS.SKL ..\\MESSAGES\\USA-MS.MSG
+        CD \\SRC\\INC
+        FOR %%F IN (NIBDOS CONST2 MSDATA MSDOSME MSTABLE) DO MASM -Mx -t -I. -I..\\INC -I..\\DOS %%F.ASM,%%F.OBJ;
+        ECHO [5/7] DOS
+        CD \\SRC\\DOS
+        FOR %%F IN (MSCODE TIME GETSET PARSE MISC MISC2 CRIT) DO MASM -Mx -t -I. -I..\\INC %%F.ASM,%%F.OBJ;
+        FOR %%F IN (CPMIO CPMIO2 MSDISP FCBIO FCBIO2 SEARCH) DO MASM -Mx -t -I. -I..\\INC %%F.ASM,%%F.OBJ;
+        FOR %%F IN (PATH IOCTL DELETE RENAME FINFO DUP CREATE) DO MASM -Mx -t -I. -I..\\INC %%F.ASM,%%F.OBJ;
+        FOR %%F IN (OPEN DINFO ISEARCH BUF ABORT CLOSE DIRCALL) DO MASM -Mx -t -I. -I..\\INC %%F.ASM,%%F.OBJ;
+        FOR %%F IN (DISK DISK2 DISK3 DIR DIR2 DEV MKNODE ROM) DO MASM -Mx -t -I. -I..\\INC %%F.ASM,%%F.OBJ;
+        FOR %%F IN (FCB MSCTRLC FAT PROC ALLOC SRVCALL UTIL) DO MASM -Mx -t -I. -I..\\INC %%F.ASM,%%F.OBJ;
+        FOR %%F IN (MACRO MACRO2 IFS HANDLE FILE LOCK SHARE) DO MASM -Mx -t -I. -I..\\INC %%F.ASM,%%F.OBJ;
+        MASM -Mx -t -I. -I..\\INC EXTATTR.ASM,EXTATTR.OBJ;
+        LINK @MSDOS.LNK
+        EXE2BIN MSDOS.EXE MSDOS.SYS
+        ECHO [6/7] COMMAND
         CD \\SRC\\CMD\\COMMAND
-        NMAKE
+        BUILDMSG ..\\..\\MESSAGES\\USA-MS COMMAND.SKL
+        FOR %%F IN (COMMAND1 COMMAND2 RUCODE RDATA INIT IPARSE) DO MASM -Mx -t -I. -I..\\..\\INC -I..\\..\\DOS %%F.ASM,%%F.OBJ;
+        FOR %%F IN (UINIT TCODE TBATCH TBATCH2 TFOR TCMD1A) DO MASM -Mx -t -I. -I..\\..\\INC -I..\\..\\DOS %%F.ASM,%%F.OBJ;
+        FOR %%F IN (TCMD1B TCMD2A TCMD2B TENV TENV2 TMISC1) DO MASM -Mx -t -I. -I..\\..\\INC -I..\\..\\DOS %%F.ASM,%%F.OBJ;
+        FOR %%F IN (TMISC2 TPIPE PARSE2 PATH1 PATH2 TUCODE) DO MASM -Mx -t -I. -I..\\..\\INC -I..\\..\\DOS %%F.ASM,%%F.OBJ;
+        FOR %%F IN (COPY COPYPR1 COPYPR2 CPARSE TPARSE TPRINTF) DO MASM -Mx -t -I. -I..\\..\\INC -I..\\..\\DOS %%F.ASM,%%F.OBJ;
+        FOR %%F IN (TDATA TSPC) DO MASM -Mx -t -I. -I..\\..\\INC -I..\\..\\DOS %%F.ASM,%%F.OBJ;
+        LINK @COMMAND.LNK
+        EXE2BIN COMMAND.EXE COMMAND.COM
+        ECHO [7/7] FDBOOT
         CD \\SRC\\CMD\\FDISK
-        NMAKE
-        COPY \\SRC\\BOOT\\MSBOOT.BIN \\OUT40\\MSBOOT.BIN
-        COPY \\SRC\\BOOT\\MSLOAD.COM \\OUT40\\MSLOAD.COM
-        COPY \\SRC\\BIOS\\IO.SYS \\OUT40\\IO.SYS
-        COPY \\SRC\\DOS\\MSDOS.SYS \\OUT40\\MSDOS.SYS
-        COPY \\SRC\\CMD\\COMMAND\\COMMAND.COM \\OUT40\\COMMAND.COM
-        COPY \\SRC\\CMD\\FDISK\\FDBOOT.BIN \\OUT40\\FDBOOT.BIN
+        NOSRVBLD FDISK5.SKL ..\\..\\MESSAGES\\USA-MS.MSG
+        MASM -Mx -t -I. -I..\\..\\INC -I..\\..\\DOS FDBOOT.ASM,FDBOOT.OBJ;
+        LINK FDBOOT;
+        EXE2BIN FDBOOT
+        COPY /Y \\SRC\\BOOT\\MSBOOT.BIN \\OUT40\\MSBOOT.BIN
+        COPY /Y \\SRC\\BIOS\\MSLOAD.COM \\OUT40\\MSLOAD.COM
+        COPY /Y \\SRC\\BIOS\\IO.SYS \\OUT40\\IO.SYS
+        COPY /Y \\SRC\\DOS\\MSDOS.SYS \\OUT40\\MSDOS.SYS
+        COPY /Y \\SRC\\CMD\\COMMAND\\COMMAND.COM \\OUT40\\COMMAND.COM
+        COPY /Y \\SRC\\CMD\\FDISK\\FDBOOT.BIN \\OUT40\\FDBOOT.BIN
       BLD40
 
       FileUtils.rm_f(build_d)
@@ -1771,23 +1874,30 @@ REAL_WCL16 = #{real_wcl16.inspect}
     end
 
     qemu_bin = resolve_qemu_binary
-    ok = system(
-      qemu_bin,
-      "-machine", "pc,accel=tcg",
-      "-m", "64M",
-      "-drive", "file=#{host_c},format=raw,if=ide,index=0,media=disk",
-      "-drive", "file=#{build_d},format=raw,if=ide,index=1,media=disk,cache=writethrough",
-      "-serial", "file:#{log_path}",
-      "-display", "none"
+    run_qemu_stage1_with_timeout!(
+      [
+        qemu_bin,
+        "-machine", "pc,accel=tcg",
+        "-m", "64M",
+        "-drive", "file=#{host_c},format=raw,if=ide,index=0,media=disk",
+        "-drive", "file=#{build_d},format=raw,if=ide,index=1,media=disk,cache=writethrough",
+        "-serial", "file:#{log_path}",
+        "-display", "none"
+      ],
+      log_path: log_path,
+      timeout_sec: (ENV["DOS_STAGE1_TIMEOUT_SEC"] || "900").to_i,
+      label: "Stage 1 QEMU build of MS-DOS 4.00"
     )
-    raise "Stage 1 QEMU build of MS-DOS 4.00 failed (see #{log_path})" unless ok
 
     FileUtils.mkdir_p(comp40_dir)
     mtools_extract_subdir!(build_d, "OUT40", comp40_dir)
     FileUtils.rm_f(build_d)
 
     missing = req_bins.reject { |b| File.exist?(File.join(comp40_dir, b)) }
-    raise "Missing compiled MS-DOS 4.00 binaries (#{missing.join(', ')}); see #{log_path}" unless missing.empty?
+    unless missing.empty?
+      tail = File.exist?(log_path) ? File.binread(log_path).lines.last(40).join : "(no serial log output)"
+      raise "Missing compiled MS-DOS 4.00 binaries (#{missing.join(', ')}); see #{log_path}:\n#{tail}"
+    end
 
     comp40_dir
   end
@@ -1851,15 +1961,15 @@ REAL_WCL16 = #{real_wcl16.inspect}
 
       write_dos_crlf_file!(File.join(v125_dst, "STDDOS.ASM"), File.binread(stddos))
       write_dos_crlf_file!(File.join(v125_dst, "MSDOS.ASM"), File.binread(msdos).gsub(/BIOSSEG\s+EQU\s+40H/i, "BIOSSEG EQU     70H"))
-      write_dos_crlf_file!(File.join(v125_dst, "COMMAND.ASM"), File.binread(command))
+      write_dos_crlf_file!(File.join(v125_dst, "COMMAND.ASM"), File.binread(command).gsub(/^ZERO\s+EQU\s+\$/i, "ZERO    =       $"))
       write_dos_crlf_file!(File.join(d_stage, "BUILD40.BAT"), <<~BLD125)
         @ECHO OFF
         D:
         CD \\V125
         D:\\TOOLS\\MASM.EXE STDDOS.ASM,MSDOS.OBJ,NUL,NUL;
-        D:\\TOOLS\\LINK.EXE MSDOS.OBJ,MSDOS.EXE,NUL,NUL;
+        D:\\TOOLS\\LINK.EXE MSDOS.OBJ,MSDOS.EXE;
         D:\\TOOLS\\MASM.EXE COMMAND.ASM,COMMAND.OBJ,NUL,NUL;
-        D:\\TOOLS\\LINK.EXE COMMAND.OBJ,COMMAND.EXE,NUL,NUL;
+        D:\\TOOLS\\LINK.EXE COMMAND.OBJ,COMMAND.EXE;
       BLD125
 
       FileUtils.rm_f(build_d125)
@@ -1868,22 +1978,29 @@ REAL_WCL16 = #{real_wcl16.inspect}
     end
 
     qemu_bin = resolve_qemu_binary
-    ok = system(
-      qemu_bin,
-      "-machine", "pc,accel=tcg",
-      "-m", "64M",
-      "-drive", "file=#{host_c},format=raw,if=ide,index=0,media=disk",
-      "-drive", "file=#{build_d125},format=raw,if=ide,index=1,media=disk,cache=writethrough",
-      "-serial", "file:#{log_path}",
-      "-display", "none"
+    run_qemu_stage1_with_timeout!(
+      [
+        qemu_bin,
+        "-machine", "pc,accel=tcg",
+        "-m", "64M",
+        "-drive", "file=#{host_c},format=raw,if=ide,index=0,media=disk",
+        "-drive", "file=#{build_d125},format=raw,if=ide,index=1,media=disk,cache=writethrough",
+        "-serial", "file:#{log_path}",
+        "-display", "none"
+      ],
+      log_path: log_path,
+      timeout_sec: (ENV["DOS_STAGE1_125_TIMEOUT_SEC"] || "300").to_i,
+      label: "Stage 1 QEMU build of MS-DOS 1.25"
     )
-    raise "Stage 1 QEMU build of MS-DOS 1.25 failed (see #{log_path})" unless ok
 
     Dir.mktmpdir("msdos125-out-") do |out_dir|
       mtools_extract_subdir!(build_d125, "V125", out_dir)
       msdos_exe = Dir.glob(File.join(out_dir, "**", "MSDOS.EXE"), File::FNM_CASEFOLD).first
       cmd_exe   = Dir.glob(File.join(out_dir, "**", "COMMAND.EXE"), File::FNM_CASEFOLD).first
-      raise "MS-DOS 1.25 Stage 1 did not produce MSDOS.EXE and COMMAND.EXE (see #{log_path})" unless msdos_exe && cmd_exe
+      unless msdos_exe && cmd_exe
+        tail = File.exist?(log_path) ? File.binread(log_path).lines.last(40).join : "(no serial log output)"
+        raise "MS-DOS 1.25 Stage 1 did not produce MSDOS.EXE and COMMAND.EXE (see #{log_path}):\n#{tail}"
+      end
 
       b_dos = File.binread(msdos_exe)
       hdr_d = b_dos[8, 2].unpack1("v") * 16

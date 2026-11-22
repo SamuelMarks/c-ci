@@ -258,6 +258,8 @@ start_standalone_vm() {
   _wdir="${SESSION_DIR}/work_${_os_tag}"
 
   "$RUBY_BIN" -I"${RESOLVED_BENTO_DIR}/lib" -rjson -r"${SCRIPT_DIR}/vagrant/dos_openwatcom_ci" -e '
+    STDOUT.sync = true
+    STDERR.sync = true
     work_dir  = ARGV[0]
     bento_dir = ARGV[1]
     flavor    = ARGV[2].to_sym
@@ -271,8 +273,9 @@ start_standalone_vm() {
       dos_version: ver
     )
     File.write(out_json, JSON.generate(session.transform_keys(&:to_s)))
-    STDOUT.puts(session[:serial_port])
-  ' "$_wdir" "$RESOLVED_BENTO_DIR" "$_flavor" "$_ver" "$_sfile"
+  ' "$_wdir" "$RESOLVED_BENTO_DIR" "$_flavor" "$_ver" "$_sfile" >&2
+
+  "$RUBY_BIN" -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["serial_port"]' "$_sfile"
 }
 
 #

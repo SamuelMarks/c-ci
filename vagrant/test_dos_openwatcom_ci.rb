@@ -166,4 +166,62 @@ class TestDosOpenWatcomCI < Minitest::Test
       end
     end
   end
+
+  # Verifies `run_qemu_stage1_with_timeout!` handles clean exit, failure diagnostics, and hung timeouts.
+  def test_run_qemu_stage1_with_timeout_success_failure_and_timeout
+    Dir.mktmpdir("dos-stage1-timeout-") do |dir|
+      log_ok = File.join(dir, "ok.log")
+      assert DosOpenWatcomCI.run_qemu_stage1_with_timeout!(
+        [RbConfig.ruby, "-e", "exit 0"],
+        log_path: log_ok,
+        timeout_sec: 5,
+        label: "Mock Stage 1 OK"
+      )
+
+      log_fail = File.join(dir, "fail.log")
+      err_fail = assert_raises(RuntimeError) do
+        DosOpenWatcomCI.run_qemu_stage1_with_timeout!(
+          [RbConfig.ruby, "-e", "File.write(ARGV[0], 'MOCK_SERIAL_FAIL\n'); exit 2", log_fail],
+          log_path: log_fail,
+          timeout_sec: 5,
+          label: "Mock Stage 1 Fail"
+        )
+      end
+      assert_includes err_fail.message, "Mock Stage 1 Fail failed"
+      assert_includes err_fail.message, "MOCK_SERIAL_FAIL"
+
+      log_hang = File.join(dir, "hang.log")
+      err_hang = assert_raises(RuntimeError) do
+        DosOpenWatcomCI.run_qemu_stage1_with_timeout!(
+          [RbConfig.ruby, "-e", "File.write(ARGV[0], 'MOCK_SERIAL_HANG\n'); sleep 30", log_hang],
+          log_path: log_hang,
+          timeout_sec: 1,
+          label: "Mock Stage 1 Hang"
+        )
+      end
+      assert_includes err_hang.message, "timed out after 1s"
+      assert_includes err_hang.message, "MOCK_SERIAL_HANG"
+    end
+  end
+
+  # Verifies Stage 1 FreeDOS host bootstrap uses `C:\COMMAND.COM`, serial logging, and CRLF-normalizes `TOOLS.INI`.
+  def test_stage1_freedos_config_and_tools_ini_normalization
+    rb_src = File.read(File.join(__dir__, "dos_openwatcom_ci.rb"))
+    assert_includes rb_src, "SHELL=C:\\\\COMMAND.COM C:\\\\ /E:2048 /P=C:\\\\FDAUTO.BAT"
+    refute_includes rb_src, "SHELLHIGH=C:\\\\FDOS\\\\BIN\\\\COMMAND.COM"
+    assert_includes rb_src, "C:\\\\SERINIT.COM"
+    assert_includes rb_src, "CTTY COM1"
+    refute_includes rb_src, 'sub != "TOOLS"'
+    assert_includes rb_src, "COPY /Y \\\\SRC\\\\BIOS\\\\MSLOAD.COM \\\\OUT40\\\\MSLOAD.COM"
+    assert_includes rb_src, "ZERO    =       $"
+    assert_includes rb_src, "LINK.EXE MSDOS.OBJ,MSDOS.EXE;"
+    refute_includes rb_src, "LINK.EXE MSDOS.OBJ,MSDOS.EXE,NUL,NUL;"
+  end
+
+  # Verifies `run_dos_watcom_matrix.sh` redirects VM bootstrap stdout to stderr so `serial_port` stays numeric.
+  def test_run_dos_watcom_matrix_isolates_serial_port_stdout
+    sh_src = File.read(File.expand_path("../run_dos_watcom_matrix.sh", __dir__))
+    assert_includes sh_src, '>&2'
+    assert_includes sh_src, 'JSON.parse(File.read(ARGV[0]))["serial_port"]'
+  end
 end
