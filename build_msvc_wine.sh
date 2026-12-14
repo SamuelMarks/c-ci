@@ -53,6 +53,9 @@ echo "======================================================================"
 echo "MSVC-Wine | Shared Lib (MDd) | LTO OFF | Multi-thread | RTCs"
 echo "======================================================================"
 BUILD_DIR="${SRC_DIR}/build_msvc_wine_shared"
+if [ -L "${BUILD_DIR}" ] && [ ! -d "${BUILD_DIR}" ]; then
+    mkdir -p "$(readlink "${BUILD_DIR}")"
+fi
 eval cmake -S "\"${SRC_DIR}\"" -B "\"${BUILD_DIR}\"" -DCMAKE_BUILD_TYPE="\"${BUILD_TYPE}\"" \
   -DCMAKE_SYSTEM_NAME=Windows \
   -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl \
@@ -82,6 +85,9 @@ echo "======================================================================"
 echo "MSVC-Wine | Static Lib (MTd) | LTO ON | Single-thread | RTC1"
 echo "======================================================================"
 BUILD_DIR="${SRC_DIR}/build_msvc_wine_static"
+if [ -L "${BUILD_DIR}" ] && [ ! -d "${BUILD_DIR}" ]; then
+    mkdir -p "$(readlink "${BUILD_DIR}")"
+fi
 eval cmake -S "\"${SRC_DIR}\"" -B "\"${BUILD_DIR}\"" -DCMAKE_BUILD_TYPE="\"${BUILD_TYPE}\"" \
   -DCMAKE_SYSTEM_NAME=Windows \
   -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl \

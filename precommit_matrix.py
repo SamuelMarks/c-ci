@@ -156,6 +156,61 @@ def has_cygwin():
     return False
 
 
+def ensure_build_dir(build_dir):
+    """Ensure `build_dir` exists (resolving symlinks) and clear relocated CMake caches.
+
+    When `build_dir` is a symbolic link (including a dangling link to an external
+    build volume), creates the resolved target directory while preserving the link.
+    If an existing `CMakeCache.txt` records a `CMAKE_HOME_DIRECTORY` or
+    `CMAKE_CACHEFILE_DIR` that does not match the current source/build paths,
+    removes `CMakeCache.txt` and `CMakeFiles` so CMake can reconfigure cleanly.
+
+    Args:
+        build_dir (str): Logical build directory path (e.g., `build_clang`).
+
+    Returns:
+        str: The `build_dir` path ready for `cmake -S . -B <build_dir>`.
+    """
+    target_dir = os.path.realpath(build_dir) if os.path.islink(build_dir) else build_dir
+    os.makedirs(target_dir, exist_ok=True)
+
+    cache_file = os.path.join(build_dir, "CMakeCache.txt")
+    if os.path.isfile(cache_file):
+        abs_src = os.path.abspath(".")
+        real_src = os.path.realpath(".")
+        abs_bld = os.path.abspath(build_dir)
+        real_bld = os.path.realpath(build_dir)
+        stale_cache = False
+        try:
+            with open(cache_file, "r", encoding="utf-8", errors="ignore") as fh:
+                head = fh.read(32768)
+            home_m = re.search(
+                r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", head, re.MULTILINE
+            )
+            if home_m:
+                cached_home = home_m.group(1).strip()
+                if cached_home != abs_src and os.path.realpath(cached_home) != real_src:
+                    stale_cache = True
+            cdir_m = re.search(
+                r"^CMAKE_CACHEFILE_DIR:INTERNAL=(.+)$", head, re.MULTILINE
+            )
+            if cdir_m:
+                cached_bdir = cdir_m.group(1).strip()
+                if cached_bdir not in (abs_bld, real_bld):
+                    stale_cache = True
+        except OSError:
+            stale_cache = True
+
+        if stale_cache:
+            try:
+                os.remove(cache_file)
+            except OSError:
+                pass
+            shutil.rmtree(os.path.join(target_dir, "CMakeFiles"), ignore_errors=True)
+
+    return build_dir
+
+
 def resolve_c_ci_script(script_name):
     """Locate a `c-ci` helper script across local, sibling, and standard checkout paths.
 
@@ -298,49 +353,51 @@ def main():
             sys.exit(0)
 
         if toolchain == "gcc" and has_gcc():
-            build_dir = "build_gcc"
-            os.makedirs(build_dir, exist_ok=True)
+            build_dir = ensure_build_dir("build_gcc")
             env = os.environ.copy()
             env["CC"] = "gcc"
             run_cmd(
                 [
                     "cmake",
-                    "..",
+                    "-S",
+                    ".",
+                    "-B",
+                    build_dir,
                     "-DCMAKE_BUILD_TYPE=Debug",
                     "-DCMAKE_C_FLAGS=--coverage",
                     "-DCMAKE_EXE_LINKER_FLAGS=--coverage",
                     "-DBUILD_TESTING=ON",
                 ],
-                cwd=build_dir,
                 env=env,
             )
-            run_cmd(["cmake", "--build", "."], cwd=build_dir, env=env)
+            run_cmd(["cmake", "--build", build_dir], env=env)
         elif toolchain == "clang" and has_clang():
             if not os.path.exists("CMakeLists.txt"):
                 print("No CMakeLists.txt found in current directory. Skipping build.")
                 sys.exit(0)
-            build_dir = "build_clang"
-            os.makedirs(build_dir, exist_ok=True)
+            build_dir = ensure_build_dir("build_clang")
             env = os.environ.copy()
             env["CC"] = "clang"
             run_cmd(
-                ["cmake", "..", "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON"],
-                cwd=build_dir,
+                [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    build_dir,
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DBUILD_TESTING=ON",
+                ],
                 env=env,
             )
-            run_cmd(["cmake", "--build", "."], cwd=build_dir, env=env)
+            run_cmd(["cmake", "--build", build_dir], env=env)
         elif toolchain == "msvc_2005_wine" and has_msvc_2005_wine():
             if not os.path.exists("CMakeLists.txt"):
                 print("No CMakeLists.txt found in current directory. Skipping build.")
                 sys.exit(0)
-            build_dir = "build_msvc2005_wine_static"
-            # It relies on the pre-existing build_msvc2005_wine.cmd script in c-ci
-            script_path = None
-            if os.path.exists("build_msvc2005_wine.cmd"):
-                script_path = "build_msvc2005_wine.cmd"
-            elif os.path.exists(os.path.join("..", "c-ci", "build_msvc2005_wine.cmd")):
-                script_path = os.path.join("..", "c-ci", "build_msvc2005_wine.cmd")
-            else:
+            ensure_build_dir("build_msvc2005_wine_static")
+            script_path = resolve_c_ci_script("build_msvc2005_wine.cmd")
+            if not script_path:
                 print("Could not find build_msvc2005_wine.cmd")
                 sys.exit(1)
             run_cmd(["wine", "cmd", "/c", script_path])
@@ -348,23 +405,15 @@ def main():
             if not os.path.exists("CMakeLists.txt"):
                 print("No CMakeLists.txt found in current directory. Skipping build.")
                 sys.exit(0)
-            build_dir = "build_msvc2026_wine_shared"
-            sh_script = None
-            if os.path.exists("build_msvc_wine.sh"):
-                sh_script = "build_msvc_wine.sh"
-            elif os.path.exists(os.path.join("..", "c-ci", "build_msvc_wine.sh")):
-                sh_script = os.path.join("..", "c-ci", "build_msvc_wine.sh")
+            sh_script = resolve_c_ci_script("build_msvc_wine.sh")
             if sh_script and os.name != "nt":
+                ensure_build_dir("build_msvc_wine_shared")
+                ensure_build_dir("build_msvc_wine_static")
                 run_cmd(["sh", sh_script])
             else:
-                script_path = None
-                if os.path.exists("build_msvc2026_wine.cmd"):
-                    script_path = "build_msvc2026_wine.cmd"
-                elif os.path.exists(
-                    os.path.join("..", "c-ci", "build_msvc2026_wine.cmd")
-                ):
-                    script_path = os.path.join("..", "c-ci", "build_msvc2026_wine.cmd")
-                else:
+                ensure_build_dir("build_msvc2026_wine_shared")
+                script_path = resolve_c_ci_script("build_msvc2026_wine.cmd")
+                if not script_path:
                     print("Could not find build_msvc2026_wine.cmd")
                     sys.exit(1)
                 run_cmd(["wine", "cmd", "/c", script_path])
@@ -372,42 +421,55 @@ def main():
             if not os.path.exists("CMakeLists.txt"):
                 print("No CMakeLists.txt found in current directory. Skipping build.")
                 sys.exit(0)
-            build_dir = "build_msvc"
-            os.makedirs(build_dir, exist_ok=True)
+            build_dir = ensure_build_dir("build_msvc")
             run_cmd(
-                ["cmake", "..", "-DCMAKE_BUILD_TYPE=Debug", "-DBUILD_TESTING=ON"],
-                cwd=build_dir,
+                [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    build_dir,
+                    "-DCMAKE_BUILD_TYPE=Debug",
+                    "-DBUILD_TESTING=ON",
+                ]
             )
-            run_cmd(["cmake", "--build", "."], cwd=build_dir)
+            run_cmd(["cmake", "--build", build_dir])
         elif toolchain == "mingw" and has_mingw():
-            build_dir = "build_mingw"
-            os.makedirs(build_dir, exist_ok=True)
+            build_dir = ensure_build_dir("build_mingw")
             env = os.environ.copy()
             env["CC"] = "gcc"
             run_cmd(
                 [
                     "cmake",
-                    "..",
+                    "-S",
+                    ".",
+                    "-B",
+                    build_dir,
                     "-G",
                     "MinGW Makefiles",
                     "-DCMAKE_BUILD_TYPE=Debug",
                     "-DBUILD_TESTING=ON",
                 ],
-                cwd=build_dir,
                 env=env,
             )
-            run_cmd(["cmake", "--build", "."], cwd=build_dir, env=env)
+            run_cmd(["cmake", "--build", build_dir], env=env)
         elif toolchain == "cygwin" and has_cygwin():
-            build_dir = "build_cygwin"
-            os.makedirs(build_dir, exist_ok=True)
+            build_dir = ensure_build_dir("build_cygwin")
             env = os.environ.copy()
             env["CC"] = "gcc"
             run_cmd(
-                ["cmake", "..", "-DCMAKE_BUILD_TYPE=Debug", "-DBUILD_TESTING=ON"],
-                cwd=build_dir,
+                [
+                    "cmake",
+                    "-S",
+                    ".",
+                    "-B",
+                    build_dir,
+                    "-DCMAKE_BUILD_TYPE=Debug",
+                    "-DBUILD_TESTING=ON",
+                ],
                 env=env,
             )
-            run_cmd(["cmake", "--build", "."], cwd=build_dir, env=env)
+            run_cmd(["cmake", "--build", build_dir], env=env)
         elif toolchain == "msdos":
             if not is_msdos_opted_in("."):
                 print(
@@ -477,8 +539,11 @@ def main():
             env["WINEPATH"] = winepath
 
         env["_NO_DEBUG_HEAP"] = "1"
+        ctest_cfg = "Release" if toolchain == "clang" else "Debug"
 
-        run_cmd(["ctest", "-C", "Debug", "--output-on-failure"], cwd=build_dir, env=env)
+        run_cmd(
+            ["ctest", "-C", ctest_cfg, "--output-on-failure"], cwd=build_dir, env=env
+        )
 
         # Run custom script for cdd-c or other repos that need extra test logic
         if toolchain == "gcc" and os.path.exists(
@@ -631,8 +696,8 @@ def main():
             cmd = [
                 "gcovr",
                 "-r",
-                "..",
                 ".",
+                "build_gcc",
                 "--gcov-ignore-parse-errors=all",
                 "--gcov-ignore-errors=all",
                 "--print-summary",
@@ -640,10 +705,9 @@ def main():
                 ".*vendor.*",
             ]
             if os.path.exists("gcovr.cfg"):
-                cmd.extend(["--config", "../gcovr.cfg"])
+                cmd.extend(["--config", "gcovr.cfg"])
             res = subprocess.run(
                 cmd,
-                cwd="build_gcc",
                 capture_output=True,
                 text=True,
             )

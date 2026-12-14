@@ -450,6 +450,120 @@ def test_precommit_matrix_msdos_opt_in() -> None:
             os.chdir(orig_cwd)
 
 
+def test_precommit_matrix_symlink_build_dirs_and_cmake_args() -> None:
+    """Verify `ensure_build_dir` and `main` handle symlinked build directories without `..`."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        ext_cache = root / "ext_builds"
+        repo.mkdir()
+        ext_cache.mkdir()
+        (repo / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.15)" + chr(10), encoding="utf-8"
+        )
+
+        # Dangling symlink pointing to non-existent external directory
+        dangling_target = ext_cache / "repo__build_clang"
+        build_link = repo / "build_clang"
+        build_link.symlink_to(dangling_target)
+        assert os.path.islink(str(build_link))
+        assert not dangling_target.exists()
+
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(repo)
+            ret_dir = precommit_matrix.ensure_build_dir("build_clang")
+            assert ret_dir == "build_clang"
+            assert os.path.islink("build_clang")
+            assert dangling_target.is_dir()
+
+            # Valid logical CMakeCache.txt must be preserved
+            cache_txt = build_link / "CMakeCache.txt"
+            cm_files = dangling_target / "CMakeFiles"
+            cm_files.mkdir()
+            (cm_files / "marker.txt").write_text("keep", encoding="utf-8")
+            nl = chr(10)
+            cache_txt.write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL={os.path.abspath('.')}{nl}"
+                f"CMAKE_CACHEFILE_DIR:INTERNAL={os.path.abspath('build_clang')}{nl}",
+                encoding="utf-8",
+            )
+            precommit_matrix.ensure_build_dir("build_clang")
+            assert cache_txt.is_file()
+            assert (cm_files / "marker.txt").is_file()
+
+            # Stale/relocated CMakeCache.txt must be scrubbed while keeping symlink & _deps
+            deps_dir = dangling_target / "_deps"
+            deps_dir.mkdir()
+            cache_txt.write_text(
+                f"CMAKE_HOME_DIRECTORY:INTERNAL=/nonexistent/old_source{nl}"
+                f"CMAKE_CACHEFILE_DIR:INTERNAL=/nonexistent/old_build{nl}",
+                encoding="utf-8",
+            )
+            precommit_matrix.ensure_build_dir("build_clang")
+            assert not cache_txt.exists()
+            assert not cm_files.exists()
+            assert deps_dir.is_dir()
+            assert os.path.islink("build_clang")
+
+            # Verify build clang uses `cmake -S . -B build_clang` and `cmake --build build_clang`
+            with (
+                mock.patch.object(precommit_matrix, "has_clang", return_value=True),
+                mock.patch.object(precommit_matrix, "run_cmd") as run_mock,
+                mock.patch.object(
+                    sys, "argv", ["precommit_matrix.py", "build", "clang"]
+                ),
+            ):
+                with pytest.raises(SystemExit) as exc_bc:
+                    precommit_matrix.main()
+                assert exc_bc.value.code == 0
+                assert run_mock.call_count == 2
+                cfg_args, cfg_kw = run_mock.call_args_list[0]
+                bld_args, bld_kw = run_mock.call_args_list[1]
+                assert cfg_args[0][:5] == ["cmake", "-S", ".", "-B", "build_clang"]
+                assert ".." not in cfg_args[0]
+                assert cfg_kw.get("cwd") is None
+                assert bld_args[0] == ["cmake", "--build", "build_clang"]
+                assert bld_kw.get("cwd") is None
+
+            # Verify test clang runs ctest -C Release
+            with (
+                mock.patch.object(precommit_matrix, "run_cmd") as test_mock,
+                mock.patch.object(
+                    sys, "argv", ["precommit_matrix.py", "test", "clang"]
+                ),
+            ):
+                with pytest.raises(SystemExit) as exc_tc:
+                    precommit_matrix.main()
+                assert exc_tc.value.code == 0
+                test_mock.assert_called_once()
+                t_cmd = test_mock.call_args[0][0]
+                assert t_cmd == ["ctest", "-C", "Release", "--output-on-failure"]
+
+            # Verify fallback shields gcovr runs from repo root without `..`
+            gcc_target = ext_cache / "repo__build_gcc"
+            gcc_target.mkdir()
+            (repo / "build_gcc").symlink_to(gcc_target)
+            (repo / "gcovr.cfg").write_text("filter = src/" + nl, encoding="utf-8")
+            with (
+                mock.patch.object(precommit_matrix, "is_tool", return_value=True),
+                mock.patch("subprocess.run") as sub_mock,
+                mock.patch.object(sys, "argv", ["precommit_matrix.py", "shields"]),
+            ):
+                sub_mock.return_value = mock.Mock(returncode=0, stdout="lines: 100.0%")
+                with pytest.raises(SystemExit) as exc_sh:
+                    precommit_matrix.main()
+                assert exc_sh.value.code == 0
+                g_cmd = sub_mock.call_args[0][0]
+                g_kw = sub_mock.call_args[1]
+                assert g_cmd[:4] == ["gcovr", "-r", ".", "build_gcc"]
+                assert "--config" in g_cmd and "gcovr.cfg" in g_cmd
+                assert ".." not in g_cmd and "../gcovr.cfg" not in g_cmd
+                assert g_kw.get("cwd") is None
+        finally:
+            os.chdir(orig_cwd)
+
+
 def _audit_python_doc_coverage(py_file: Path) -> list[str]:
     """Check 100% module, class, function, and parameter docstring coverage for a Python file.
 
@@ -653,6 +767,9 @@ def test_100_percent_documentation_coverage() -> None:
         ".pre-commit-config.yaml.template",
     ):
         yml_text = (REPO_ROOT / yml_rel).read_text(encoding="utf-8")
+        parsed_yml = yaml.safe_load(yml_text)
+        if not isinstance(parsed_yml, dict):
+            violations.append(f"{yml_rel}: failed to parse as YAML mapping")
         if "@file" not in yml_text or "@brief" not in yml_text:
             violations.append(f"{yml_rel}: missing @file/@brief header")
 
