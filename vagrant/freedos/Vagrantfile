@@ -65,8 +65,9 @@ Vagrant.configure("2") do |config|
   # Only insert SSH keys on targets that actually use SSH.
   config.ssh.insert_key = false
 
-  # Define the FreeDOS (16-bit / 32-bit x86 DOS) guest
-  config.vm.define "freedos", primary: true do |t|
+  # Define the FreeDOS (16-bit / 32-bit x86 DOS) guest (optionally scoped per repo)
+  freedos_vm_name = DosOpenWatcomCI.resolve_vagrant_vm_name("freedos")
+  config.vm.define freedos_vm_name, primary: true do |t|
     t.vm.box = ENV["FREEDOS_BOX"] || "bento/freedos"
     t.vm.guest = :freedos
     t.vm.communicator = :freedos
@@ -79,7 +80,7 @@ Vagrant.configure("2") do |config|
       serial_host,
       default_port: 2323,
       env_var: "FREEDOS_SERIAL_PORT",
-      state_filename: "freedos_serial_port"
+      state_filename: "#{freedos_vm_name}_serial_port"
     )
 
     if defined?(Bento::VagrantFreedos::Config)

@@ -28,6 +28,13 @@ if "%~1"=="--test" (
     exit /b %ERRORLEVEL%
 )
 
+where ruby >nul 2>nul
+if %ERRORLEVEL% equ 0 (
+    set "DOS_CMAKE_CONFIGURE_FLAGS=%*"
+    ruby -r"%~dp0vagrant/dos_openwatcom_ci" -e "STDOUT.sync=true; archs=(ENV['MSDOS_ARCHS'] || ENV['DOS_MATRIX_ARCH'] || 'I86,I386').split(','); DosOpenWatcomCI.compile_dos_archs!(project_dir: ARGV[0], arch_list: archs, base_dir: ARGV[1], parallel: true)" "%SRC_DIR%" "%~dp0vagrant/freedos"
+    exit /b %ERRORLEVEL%
+)
+
 if defined WATCOM (
     if exist "%WATCOM%/binnt64" (
         set "OW_BIN=%WATCOM%/binnt64"
@@ -62,7 +69,7 @@ set "EDPATH=%WATCOM%/eddat"
 echo ======================================================================
 echo DOS OpenWatcom ^| Static Lib ^| ANSI
 echo ======================================================================
-set "BUILD_DIR=%CD%/build_dos_watcom"
+set "BUILD_DIR=%CD%/build_msdos_i86"
 
 cmake -S "%SRC_DIR%" -B "%BUILD_DIR%" -G "Watcom WMake" -DCMAKE_SYSTEM_NAME=DOS -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=ON %*
 if errorlevel 1 exit /b 1

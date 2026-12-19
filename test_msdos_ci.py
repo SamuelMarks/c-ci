@@ -708,6 +708,93 @@ def _audit_ruby_doc_coverage(rb_file: Path) -> list[str]:
     return issues
 
 
+def _audit_shell_doc_coverage(sh_file: Path) -> list[str]:
+    """Check `@file`/`@brief` headers and `@function`/`@description`/`@param`/`@return` tags in a shell script.
+
+    Args:
+        sh_file (Path): Path to the POSIX shell script to inspect.
+
+    Returns:
+        list[str]: Human-readable documentation coverage violations (empty when 100%).
+    """
+    issues: list[str] = []
+    sh_text = sh_file.read_text(encoding="utf-8")
+    if "@file" not in sh_text or "@brief" not in sh_text:
+        issues.append(f"{sh_file.name}: missing @file/@brief header")
+    for idx, line in enumerate(sh_text.splitlines()):
+        fn_match = re.match(r"^([a-zA-Z0-9_]+)\(\)\s*\{", line)
+        if fn_match:
+            fn_name = fn_match.group(1)
+            lines = sh_text.splitlines()
+            j = idx - 1
+            doc_block: list[str] = []
+            while j >= 0 and lines[j].strip().startswith("#"):
+                doc_block.insert(0, lines[j].strip())
+                j -= 1
+            joined = chr(10).join(doc_block)
+            issues.extend(
+                f"{sh_file.name}:{idx + 1}: shell function {fn_name} missing {tag}"
+                for tag in ("@function", "@description", "@param", "@return")
+                if tag not in joined
+            )
+    return issues
+
+
+def _audit_cmd_doc_coverage(cmd_file: Path) -> list[str]:
+    """Check `@file`, `@brief`, `@description`, and `@param` headers in a Windows `.cmd` batch script.
+
+    Args:
+        cmd_file (Path): Path to the Windows `.cmd` file to inspect.
+
+    Returns:
+        list[str]: Human-readable documentation coverage violations (empty when 100%).
+    """
+    cmd_text = cmd_file.read_text(encoding="utf-8")
+    return [
+        f"{cmd_file.name}: missing {tag} header documentation"
+        for tag in ("@file", "@brief", "@description", "@param")
+        if tag not in cmd_text
+    ]
+
+
+def _audit_ps1_doc_coverage(ps1_file: Path) -> list[str]:
+    """Check `.SYNOPSIS`, `.DESCRIPTION`, and `.PARAMETER Msdos` comment-based help in a PowerShell script.
+
+    Args:
+        ps1_file (Path): Path to the `.ps1` file to inspect.
+
+    Returns:
+        list[str]: Human-readable documentation coverage violations (empty when 100%).
+    """
+    ps1_text = ps1_file.read_text(encoding="utf-8")
+    return [
+        f"{ps1_file.name}: missing {ps_tag}"
+        for ps_tag in (".SYNOPSIS", ".DESCRIPTION", ".PARAMETER Msdos")
+        if ps_tag not in ps1_text
+    ]
+
+
+def _audit_yaml_doc_coverage(yml_file: Path, label: str | None = None) -> list[str]:
+    """Check valid YAML mapping structure and `@file`/`@brief` header documentation.
+
+    Args:
+        yml_file (Path): Path to the YAML file to inspect.
+        label (str | None): Optional display label for error reporting.
+
+    Returns:
+        list[str]: Human-readable documentation coverage violations (empty when 100%).
+    """
+    disp = label or yml_file.name
+    issues: list[str] = []
+    yml_text = yml_file.read_text(encoding="utf-8")
+    parsed_yml = yaml.safe_load(yml_text)
+    if not isinstance(parsed_yml, dict):
+        issues.append(f"{disp}: failed to parse as YAML mapping")
+    if "@file" not in yml_text or "@brief" not in yml_text:
+        issues.append(f"{disp}: missing @file/@brief header")
+    return issues
+
+
 def test_100_percent_documentation_coverage() -> None:
     """Enforce 100% file, module, class, function, and arg doc coverage across touched files."""
     violations: list[str] = []
@@ -719,29 +806,15 @@ def test_100_percent_documentation_coverage() -> None:
     ):
         violations.extend(_audit_python_doc_coverage(REPO_ROOT / py_name))
 
-    for rb_rel in ("vagrant/dos_openwatcom_ci.rb", "vagrant/test_dos_openwatcom_ci.rb"):
+    for rb_rel in (
+        "vagrant/dos_ci_isolation.rb",
+        "vagrant/dos_openwatcom_ci.rb",
+        "vagrant/test_dos_openwatcom_ci.rb",
+    ):
         violations.extend(_audit_ruby_doc_coverage(REPO_ROOT / rb_rel))
 
     for sh_name in ("run_dos_watcom_matrix.sh", "build_dos_watcom.sh"):
-        sh_text = (REPO_ROOT / sh_name).read_text(encoding="utf-8")
-        if "@file" not in sh_text or "@brief" not in sh_text:
-            violations.append(f"{sh_name}: missing @file/@brief header")
-        lines = sh_text.splitlines()
-        for idx, line in enumerate(lines):
-            fn_match = re.match(r"^([a-zA-Z0-9_]+)\(\)\s*\{", line)
-            if fn_match:
-                fn_name = fn_match.group(1)
-                j = idx - 1
-                doc_block: list[str] = []
-                while j >= 0 and lines[j].strip().startswith("#"):
-                    doc_block.insert(0, lines[j].strip())
-                    j -= 1
-                joined = chr(10).join(doc_block)
-                for tag in ("@function", "@description", "@param", "@return"):
-                    if tag not in joined:
-                        violations.append(
-                            f"{sh_name}:{idx + 1}: shell function {fn_name} missing {tag}"
-                        )
+        violations.extend(_audit_shell_doc_coverage(REPO_ROOT / sh_name))
 
     for cmd_name in (
         "run_dos_watcom_matrix.cmd",
@@ -750,15 +823,9 @@ def test_100_percent_documentation_coverage() -> None:
         "build_all_serial.cmd",
         "duplicate_gh_actions.cmd",
     ):
-        cmd_text = (REPO_ROOT / cmd_name).read_text(encoding="utf-8")
-        for tag in ("@file", "@brief", "@description", "@param"):
-            if tag not in cmd_text:
-                violations.append(f"{cmd_name}: missing {tag} header documentation")
+        violations.extend(_audit_cmd_doc_coverage(REPO_ROOT / cmd_name))
 
-    ps1_text = (REPO_ROOT / "build_all_parallel.ps1").read_text(encoding="utf-8")
-    for ps_tag in (".SYNOPSIS", ".DESCRIPTION", ".PARAMETER Msdos"):
-        if ps_tag not in ps1_text:
-            violations.append(f"build_all_parallel.ps1: missing {ps_tag}")
+    violations.extend(_audit_ps1_doc_coverage(REPO_ROOT / "build_all_parallel.ps1"))
 
     for yml_rel in (
         ".github/workflows/c-cmake-ci.yml",
@@ -766,14 +833,120 @@ def test_100_percent_documentation_coverage() -> None:
         ".pre-commit-config.yaml",
         ".pre-commit-config.yaml.template",
     ):
-        yml_text = (REPO_ROOT / yml_rel).read_text(encoding="utf-8")
-        parsed_yml = yaml.safe_load(yml_text)
-        if not isinstance(parsed_yml, dict):
-            violations.append(f"{yml_rel}: failed to parse as YAML mapping")
-        if "@file" not in yml_text or "@brief" not in yml_text:
-            violations.append(f"{yml_rel}: missing @file/@brief header")
+        violations.extend(_audit_yaml_doc_coverage(REPO_ROOT / yml_rel, label=yml_rel))
 
     nl = chr(10)
     assert violations == [], (
         "Documentation coverage violations:" + nl + nl.join(violations)
     )
+
+
+def test_doc_auditors_detect_missing_docs() -> None:
+    """Verify Python, Ruby, Shell, Batch, PowerShell, and YAML doc auditors detect all missing-doc cases."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        nl = chr(10)
+
+        bad_py = root / "bad.py"
+        bad_py.write_text(
+            nl.join(
+                [
+                    "class UndocumentedClass:",
+                    "    pass",
+                    "",
+                    "def undoc_fn(x):",
+                    "    return x",
+                    "",
+                    "def partial_fn(a, *var_a, **kw_a):",
+                    '    """Doc mentioning only a."""',
+                    "    return (a, var_a, kw_a)",
+                ]
+            )
+            + nl,
+            encoding="utf-8",
+        )
+        py_issues = _audit_python_doc_coverage(bad_py)
+        assert any("missing module docstring" in i for i in py_issues)
+        assert any("class UndocumentedClass missing docstring" in i for i in py_issues)
+        assert any("function undoc_fn missing docstring" in i for i in py_issues)
+        assert any("missing arg 'var_a'" in i for i in py_issues)
+        assert any("missing arg 'kw_a'" in i for i in py_issues)
+
+        bad_rb = root / "bad.rb"
+        bad_rb.write_text(
+            nl.join(
+                [
+                    "module UndocMod",
+                    "  def undoc_m(alpha)",
+                    "    alpha",
+                    "  end",
+                    "",
+                    "  # Incomplete doc without return or param",
+                    "  def partial_m(beta, )",
+                    "    beta",
+                    "  end",
+                    "end",
+                ]
+            )
+            + nl,
+            encoding="utf-8",
+        )
+        rb_issues = _audit_ruby_doc_coverage(bad_rb)
+        assert any("missing @file header" in i for i in rb_issues)
+        assert any("module UndocMod missing doc comment" in i for i in rb_issues)
+        assert any("method undoc_m missing YARD doc" in i for i in rb_issues)
+        assert any("method partial_m missing @return tag" in i for i in rb_issues)
+        assert any("method partial_m missing @param for 'beta'" in i for i in rb_issues)
+
+        bad_sh = root / "bad.sh"
+        bad_sh.write_text(
+            f"#!/bin/sh{nl}foo() {{{nl}  return 0{nl}}}{nl}", encoding="utf-8"
+        )
+        sh_issues = _audit_shell_doc_coverage(bad_sh)
+        assert any("missing @file/@brief header" in i for i in sh_issues)
+        assert any("shell function foo missing @function" in i for i in sh_issues)
+
+        bad_cmd = root / "bad.cmd"
+        bad_cmd.write_text(f"@echo off{nl}", encoding="utf-8")
+        assert len(_audit_cmd_doc_coverage(bad_cmd)) == 4
+
+        bad_ps1 = root / "bad.ps1"
+        bad_ps1.write_text(f"Write-Host 'hi'{nl}", encoding="utf-8")
+        assert len(_audit_ps1_doc_coverage(bad_ps1)) == 3
+
+        bad_yml = root / "bad.yml"
+        bad_yml.write_text(f"- item1{nl}- item2{nl}", encoding="utf-8")
+        yml_issues = _audit_yaml_doc_coverage(bad_yml)
+        assert any("failed to parse as YAML mapping" in i for i in yml_issues)
+        assert any("missing @file/@brief header" in i for i in yml_issues)
+
+
+def test_dos_shell_scripts_lifecycle_and_parallel_flags() -> None:
+    """Verify shell script signal traps, owner-PID exports, help flags, and Vagrantfile scoping."""
+    matrix_sh = REPO_ROOT / "run_dos_watcom_matrix.sh"
+    matrix_txt = matrix_sh.read_text(encoding="utf-8")
+    assert "trap 'cleanup' EXIT INT TERM HUP" in matrix_txt
+    assert 'export DOS_SESSION_OWNER_PID="$$"' in matrix_txt
+    assert "DosOpenWatcomCI.run_dos_matrix!" in matrix_txt
+
+    help_res = subprocess.run(
+        ["sh", str(matrix_sh), "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--parallel-vms" in help_res.stdout
+    assert "--serial-vms" in help_res.stdout
+    assert "--smoke-vm" in help_res.stdout
+
+    build_sh = (REPO_ROOT / "build_dos_watcom.sh").read_text(encoding="utf-8")
+    assert "DosOpenWatcomCI.compile_dos_archs!" in build_sh
+
+    msdos_vf = (REPO_ROOT / "vagrant" / "msdos" / "Vagrantfile").read_text(
+        encoding="utf-8"
+    )
+    freedos_vf = (REPO_ROOT / "vagrant" / "freedos" / "Vagrantfile").read_text(
+        encoding="utf-8"
+    )
+    assert "DosOpenWatcomCI.resolve_vagrant_vm_name" in msdos_vf
+    assert "DosOpenWatcomCI.resolve_vagrant_vm_name" in freedos_vf

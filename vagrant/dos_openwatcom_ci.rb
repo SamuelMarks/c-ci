@@ -11,6 +11,7 @@ require "shellwords"
 require "socket"
 require "tempfile"
 require "timeout"
+require_relative "dos_ci_isolation"
 
 # Shared OpenWatcom v2 cross-compilation, 16-bit OMF translation-unit splitting,
 # 32-bit DOS/32A protected-mode legacy MS-DOS patching, headless QEMU lifecycle
@@ -19,6 +20,9 @@ require "timeout"
 # (`bento/freedos`) and Microsoft MS-DOS (`bento/msdos-1.25`, `bento/msdos-2.0`,
 # `bento/msdos-4.0`) guests.
 module DosOpenWatcomCI
+  include Isolation
+  extend Isolation
+
   # @return [String] Default OpenWatcom v2 snapshot release URL.
   DEFAULT_OW_URL = "https://github.com/open-watcom/open-watcom-v2/releases/download/Current-build/ow-snapshot.tar.xz"
   # @return [String] Backslash character.
@@ -179,7 +183,8 @@ module DosOpenWatcomCI
   end
 
   #
-  # Finds an available TCP port starting from `preferred_port`.
+  # Finds an available TCP port starting from `preferred_port` without connecting
+  # to or disrupting active single-client QEMU Telnet serial servers.
   #
   # @param [String] host Hostname or IP address to probe.
   # @param [Integer] preferred_port Preferred starting TCP port.
@@ -188,16 +193,17 @@ module DosOpenWatcomCI
   def find_free_serial_port(host = "127.0.0.1", preferred_port: 2324)
     [0, 10_000, 20_000, 30_000, 100, 200, 300].each do |offset|
       cand = preferred_port + offset
-      return cand unless port_in_use?(host, cand)
+      next if cand <= 0 || cand > 65_535
+
+      return cand if port_available_to_bind?(host, cand) && !port_reserved_by_live_pid?(cand)
     end
-    sock = TCPServer.new(host, 0)
-    ephemeral = sock.addr[1]
-    sock.close
-    ephemeral
+    reserve_ephemeral_tcp_port(host)
   end
 
   #
-  # Resolves a deterministic, conflict-free TCP serial port for a DOS VM.
+  # Resolves a deterministic, conflict-free TCP serial port for a DOS VM,
+  # respecting per-repository `VAGRANT_DOTFILE_PATH` isolation and guarding port
+  # allocation under an exclusive advisory file lock.
   #
   # @param [String] base_dir Vagrantfile directory.
   # @param [String] host Serial bind address.
@@ -209,16 +215,19 @@ module DosOpenWatcomCI
   def resolve_serial_port(base_dir, host = "127.0.0.1", default_port: 2323, env_var: "FREEDOS_SERIAL_PORT", state_filename: "freedos_serial_port")
     return ENV[env_var].to_i if ENV[env_var] && !ENV[env_var].strip.empty?
 
-    port_file = File.join(base_dir, ".vagrant", state_filename)
-    if File.exist?(port_file)
-      saved = File.read(port_file).strip.to_i
-      return saved if saved.positive?
-    end
+    dot_dir   = resolve_vagrant_dotfile_path(base_dir)
+    port_file = File.join(dot_dir, state_filename)
+    with_exclusive_file_lock("#{port_file}.lock", label: "Vagrant serial port (#{state_filename})") do
+      if File.exist?(port_file)
+        saved = File.read(port_file).strip.to_i
+        return saved if saved.positive?
+      end
 
-    chosen = port_in_use?(host, default_port) ? (default_port + 10_000) : default_port
-    FileUtils.mkdir_p(File.dirname(port_file))
-    File.write(port_file, chosen.to_s)
-    chosen
+      chosen = find_free_serial_port(host, preferred_port: default_port)
+      FileUtils.mkdir_p(File.dirname(port_file))
+      File.write(port_file, chosen.to_s)
+      chosen
+    end
   end
 
   #
@@ -290,7 +299,7 @@ module DosOpenWatcomCI
 
   #
   # Ensures the OpenWatcom v2 compiler toolchain is downloaded and extracted on
-  # the host, returning the resolved `WATCOM` root path.
+  # the host under an exclusive advisory lockfile, returning the resolved `WATCOM` root path.
   #
   # @param [String] base_dir Base workspace directory for fallback `.watcom` storage.
   # @param [Proc, nil] log_info Optional logger callback accepting a message string.
@@ -299,27 +308,33 @@ module DosOpenWatcomCI
   def ensure_host_openwatcom!(base_dir, log_info: nil)
     logger      = log_info || ->(msg) { $stdout.puts(msg) }
     watcom_root = resolve_watcom_root(base_dir)
-    ow_url      = ENV["OPENWATCOM_URL"] || DEFAULT_OW_URL
     bin_sub     = host_bin_subdir(watcom_root)
     wcl_check   = File.join(watcom_root, bin_sub, "wcl")
     wcl_exe     = File.join(watcom_root, bin_sub, "wcl.exe")
+    return watcom_root if File.exist?(wcl_check) || File.exist?(wcl_exe)
 
-    unless File.exist?(wcl_check) || File.exist?(wcl_exe)
-      logger.call("==> [OpenWatcom] Installing OpenWatcom v2 into #{watcom_root}...")
-      FileUtils.mkdir_p(watcom_root)
-      archive_path = File.join(watcom_root, "ow-snapshot.tar.xz")
+    with_exclusive_file_lock("#{watcom_root}.lock", label: "OpenWatcom v2 bootstrap", log_info: logger) do
+      bin_sub   = host_bin_subdir(watcom_root)
+      wcl_check = File.join(watcom_root, bin_sub, "wcl")
+      wcl_exe   = File.join(watcom_root, bin_sub, "wcl.exe")
+      unless File.exist?(wcl_check) || File.exist?(wcl_exe)
+        ow_url = ENV["OPENWATCOM_URL"] || DEFAULT_OW_URL
+        logger.call("==> [OpenWatcom] Installing OpenWatcom v2 into #{watcom_root}...")
+        FileUtils.mkdir_p(watcom_root)
+        archive_path = File.join(watcom_root, "ow-snapshot.tar.xz")
 
-      unless File.exist?(archive_path) && File.size(archive_path) > 1_000_000
-        logger.call("==> [OpenWatcom] Downloading #{ow_url}...")
-        dl_ok = system("curl", "-fL", "--retry", "3", "-o", "#{archive_path}.part", ow_url)
-        raise "Failed to download OpenWatcom from #{ow_url}" unless dl_ok
+        unless File.exist?(archive_path) && File.size(archive_path) > 1_000_000
+          logger.call("==> [OpenWatcom] Downloading #{ow_url}...")
+          dl_ok = system("curl", "-fL", "--retry", "3", "-o", "#{archive_path}.part", ow_url)
+          raise "Failed to download OpenWatcom from #{ow_url}" unless dl_ok
 
-        FileUtils.mv("#{archive_path}.part", archive_path)
+          FileUtils.mv("#{archive_path}.part", archive_path)
+        end
+
+        logger.call("==> [OpenWatcom] Extracting OpenWatcom v2 archive...")
+        extract_ok = system("tar", "-xJf", archive_path, "-C", watcom_root)
+        raise "Failed to extract #{archive_path}" unless extract_ok
       end
-
-      logger.call("==> [OpenWatcom] Extracting OpenWatcom v2 archive...")
-      extract_ok = system("tar", "-xJf", archive_path, "-C", watcom_root)
-      raise "Failed to extract #{archive_path}" unless extract_ok
     end
 
     watcom_root
@@ -328,7 +343,7 @@ module DosOpenWatcomCI
   #
   # Provisions a running FreeDOS or MS-DOS guest with `C:\TEMP` (when supported)
   # and `DOS32A.EXE` (patched for legacy MS-DOS 1.25/2.0 or standard for 4.0/FreeDOS)
-  # so 32-bit `I386` protected-mode executables can execute via CTest.
+  # over either a Unix domain socket or TCP Telnet serial port.
   #
   # @param [String] watcom_root Host OpenWatcom root directory.
   # @param [String] serial_host Serial/Telnet bind address.
@@ -337,9 +352,11 @@ module DosOpenWatcomCI
   # @param [String] dos_version Target DOS version (`"1.25"`, `"2.0"`, `"4.0"`, or `"1.3"`).
   # @param [Boolean] upload_dos32a Whether `DOS32A.EXE` must be uploaded into the guest.
   # @param [Object, nil] machine Optional Vagrant machine object.
+  # @param [String, nil] serial_socket Optional Unix domain socket path overriding TCP.
+  # @param [Boolean] return_ver_output When true, returns the guest `VER` string instead of `true`.
   # @param [Proc, nil] log_info Optional info logger callback.
   # @param [Proc, nil] log_detail Optional detail logger callback.
-  # @return [Boolean] True if guest provisioning succeeded or port was offline.
+  # @return [Boolean, String] True (or `VER` line when `return_ver_output` is true), or false if offline.
   #
   def provision_dos_guest!(
     watcom_root,
@@ -349,14 +366,17 @@ module DosOpenWatcomCI
     dos_version: "4.0",
     upload_dos32a: true,
     machine: nil,
+    serial_socket: nil,
+    return_ver_output: false,
     log_info: nil,
     log_detail: nil
   )
     load_bento_plugins!
-    return false unless port_in_use?(serial_host, serial_port)
+    return false unless endpoint_reachable?(serial_host, serial_port, serial_socket: serial_socket)
 
     info_cb   = log_info || ->(msg) { $stdout.puts(msg) }
     detail_cb = log_detail || ->(msg) { $stdout.puts(msg) }
+    ep_label  = (serial_socket && !serial_socket.to_s.strip.empty?) ? serial_socket : "#{serial_host}:#{serial_port}"
 
     dos32a_src = [
       File.join(watcom_root, "binw", "dos32a.exe"),
@@ -364,90 +384,102 @@ module DosOpenWatcomCI
     ].find { |p| File.file?(p) }
 
     if dos_flavor == :msdos && defined?(Bento::VagrantMsdos::Communicator)
-      own_comm = false
-      comm = if machine && machine.respond_to?(:communicate) && machine.communicate.instance_variable_get(:@socket)
-               machine.communicate
-             else
-               own_comm = true
-               cfg = Bento::VagrantMsdos::Config.new
-               cfg.host = serial_host
-               cfg.port = serial_port
-               cfg.dos_version = dos_version
-               cfg.finalize!
-               vm_s   = Struct.new(:communicator, :guest).new(:msdos, :msdos)
-               conf_s = Struct.new(:vm, :msdos).new(vm_s, cfg)
-               mach_s = Struct.new(:config, :data_dir).new(conf_s, nil)
-               Bento::VagrantMsdos::Communicator.new(mach_s)
-             end
-      begin
-        info_cb.call("==> [OpenWatcom] Provisioning MS-DOS #{dos_version} guest on #{serial_host}:#{serial_port}...")
-        if comm.msdos_config.supports_subdirectories?
-          comm.execute("IF NOT EXIST C:#{BS}TEMP#{BS}NUL MKDIR C:#{BS}TEMP", error_check: false)
-          comm.execute("IF NOT EXIST C:#{BS}BENTO#{BS}NUL MKDIR C:#{BS}BENTO", error_check: false)
-        end
-
-        if upload_dos32a && dos32a_src
-          is_v4     = dos_version.to_s.start_with?("4")
-          raw_d32   = File.binread(dos32a_src)
-          d32_bytes = is_v4 ? raw_d32 : patch_dos32a_for_legacy_dos(raw_d32)
-          dest_d32  = is_v4 ? "C:#{BS}BENTO#{BS}DOS32A.EXE" : "C:#{BS}DOS32A.EXE"
-          Tempfile.create(["dos32a_staged", ".exe"]) do |tf|
-            tf.binmode
-            tf.write(d32_bytes)
-            tf.flush
-            detail_cb.call("    Uploading #{is_v4 ? 'DOS32A.EXE' : 'legacy-patched DOS32A.EXE'} to #{dest_d32}...")
-            fast_upload_file!(comm, tf.path, dest_d32, dos_flavor: :msdos)
+      with_communicator_retries do
+        own_comm = false
+        comm = if machine && machine.respond_to?(:communicate) && machine.communicate.instance_variable_get(:@socket)
+                 machine.communicate
+               else
+                 own_comm = true
+                 build_dos_communicator(
+                   dos_flavor: :msdos,
+                   dos_version: dos_version,
+                   serial_host: serial_host,
+                   serial_port: serial_port,
+                   serial_socket: serial_socket
+                 )
+               end
+        begin
+          info_cb.call("==> [OpenWatcom] Provisioning MS-DOS #{dos_version} guest on #{ep_label}...")
+          if comm.msdos_config.supports_subdirectories?
+            comm.execute("IF NOT EXIST C:#{BS}TEMP#{BS}NUL MKDIR C:#{BS}TEMP", error_check: false)
+            comm.execute("IF NOT EXIST C:#{BS}BENTO#{BS}NUL MKDIR C:#{BS}BENTO", error_check: false)
           end
-        end
 
-        ver_out = +""
-        comm.execute("VER", error_check: false) { |_t, data| ver_out << data }
-        detail_cb.call("    MS-DOS guest verified: #{ver_out.strip}")
-      ensure
-        comm.send(:close_socket) if own_comm && comm.respond_to?(:close_socket, true)
+          if upload_dos32a && dos32a_src
+            is_v4 = dos_version.to_s.start_with?("4")
+            already_present = false
+            if is_v4
+              dir_bento = +""
+              comm.execute("DIR C:#{BS}BENTO", error_check: false) { |_t, d| dir_bento << d }
+              already_present = dir_bento.include?("DOS32A")
+            end
+
+            unless already_present
+              raw_d32   = File.binread(dos32a_src)
+              d32_bytes = is_v4 ? raw_d32 : patch_dos32a_for_legacy_dos(raw_d32)
+              dest_d32  = is_v4 ? "C:#{BS}BENTO#{BS}DOS32A.EXE" : "C:#{BS}DOS32A.EXE"
+              Tempfile.create(["dos32a_staged", ".exe"]) do |tf|
+                tf.binmode
+                tf.write(d32_bytes)
+                tf.flush
+                detail_cb.call("    Uploading #{is_v4 ? 'DOS32A.EXE' : 'legacy-patched DOS32A.EXE'} to #{dest_d32}...")
+                fast_upload_file!(comm, tf.path, dest_d32, dos_flavor: :msdos)
+              end
+            end
+          end
+
+          ver_out = +""
+          comm.execute("VER", error_check: false) { |_t, data| ver_out << data }
+          ver_line = ver_out.lines.map(&:strip).reject(&:empty?).first || "MS-DOS #{dos_version}"
+          detail_cb.call("    MS-DOS guest verified: #{ver_line}")
+          return_ver_output ? ver_line : true
+        ensure
+          comm.send(:close_socket) if own_comm && comm.respond_to?(:close_socket, true)
+        end
       end
-      true
     elsif dos_flavor == :freedos && defined?(Bento::VagrantFreedos::Communicator)
-      own_comm = false
-      comm = if machine && machine.respond_to?(:communicate) && machine.communicate.instance_variable_get(:@socket)
-               machine.communicate
-             else
-               own_comm = true
-               cfg = Bento::VagrantFreedos::Config.new
-               cfg.host = serial_host
-               cfg.port = serial_port
-               cfg.finalize!
-               vm_s   = Struct.new(:communicator, :guest).new(:freedos, :freedos)
-               conf_s = Struct.new(:vm, :freedos).new(vm_s, cfg)
-               mach_s = Struct.new(:config, :data_dir).new(conf_s, nil)
-               Bento::VagrantFreedos::Communicator.new(mach_s)
-             end
-      begin
-        info_cb.call("==> [OpenWatcom] Configuring C:#{BS}WATCOM and DOS extenders inside FreeDOS guest (port #{serial_port})...")
-        comm.execute("IF NOT EXIST C:#{BS}WATCOM#{BS}NUL MKDIR C:#{BS}WATCOM", error_check: false)
-        comm.execute("IF NOT EXIST C:#{BS}WATCOM#{BS}BINW#{BS}NUL MKDIR C:#{BS}WATCOM#{BS}BINW", error_check: false)
-        comm.execute("IF NOT EXIST C:#{BS}BENTO#{BS}NUL MKDIR C:#{BS}BENTO", error_check: false)
-        comm.execute("IF NOT EXIST C:#{BS}TEMP#{BS}NUL MKDIR C:#{BS}TEMP", error_check: false)
+      with_communicator_retries do
+        own_comm = false
+        comm = if machine && machine.respond_to?(:communicate) && machine.communicate.instance_variable_get(:@socket)
+                 machine.communicate
+               else
+                 own_comm = true
+                 build_dos_communicator(
+                   dos_flavor: :freedos,
+                   dos_version: dos_version,
+                   serial_host: serial_host,
+                   serial_port: serial_port,
+                   serial_socket: serial_socket
+                 )
+               end
+        begin
+          info_cb.call("==> [OpenWatcom] Configuring C:#{BS}WATCOM and DOS extenders inside FreeDOS guest (#{ep_label})...")
+          comm.execute("IF NOT EXIST C:#{BS}WATCOM#{BS}NUL MKDIR C:#{BS}WATCOM", error_check: false)
+          comm.execute("IF NOT EXIST C:#{BS}WATCOM#{BS}BINW#{BS}NUL MKDIR C:#{BS}WATCOM#{BS}BINW", error_check: false)
+          comm.execute("IF NOT EXIST C:#{BS}BENTO#{BS}NUL MKDIR C:#{BS}BENTO", error_check: false)
+          comm.execute("IF NOT EXIST C:#{BS}TEMP#{BS}NUL MKDIR C:#{BS}TEMP", error_check: false)
 
-        if upload_dos32a && dos32a_src
-          dir_bento = +""
-          comm.execute("DIR C:#{BS}BENTO", error_check: false) { |_t, d| dir_bento << d }
-          unless dir_bento.include?("DOS32A")
-            detail_cb.call("    Uploading DOS32A.EXE to C:#{BS}BENTO#{BS}DOS32A.EXE and C:#{BS}BENTO#{BS}DOS4GW.EXE...")
-            fast_upload_file!(comm, dos32a_src, "C:#{BS}BENTO#{BS}DOS32A.EXE", dos_flavor: :freedos)
-            comm.execute("COPY /Y C:#{BS}BENTO#{BS}DOS32A.EXE C:#{BS}BENTO#{BS}DOS4GW.EXE > NUL", error_check: false)
-            comm.execute("COPY /Y C:#{BS}BENTO#{BS}DOS32A.EXE C:#{BS}WATCOM#{BS}BINW#{BS}DOS32A.EXE > NUL", error_check: false)
-            comm.execute("COPY /Y C:#{BS}BENTO#{BS}DOS32A.EXE C:#{BS}WATCOM#{BS}BINW#{BS}DOS4GW.EXE > NUL", error_check: false)
+          if upload_dos32a && dos32a_src
+            dir_bento = +""
+            comm.execute("DIR C:#{BS}BENTO", error_check: false) { |_t, d| dir_bento << d }
+            unless dir_bento.include?("DOS32A")
+              detail_cb.call("    Uploading DOS32A.EXE to C:#{BS}BENTO#{BS}DOS32A.EXE and C:#{BS}BENTO#{BS}DOS4GW.EXE...")
+              fast_upload_file!(comm, dos32a_src, "C:#{BS}BENTO#{BS}DOS32A.EXE", dos_flavor: :freedos)
+              comm.execute("COPY /Y C:#{BS}BENTO#{BS}DOS32A.EXE C:#{BS}BENTO#{BS}DOS4GW.EXE > NUL", error_check: false)
+              comm.execute("COPY /Y C:#{BS}BENTO#{BS}DOS32A.EXE C:#{BS}WATCOM#{BS}BINW#{BS}DOS32A.EXE > NUL", error_check: false)
+              comm.execute("COPY /Y C:#{BS}BENTO#{BS}DOS32A.EXE C:#{BS}WATCOM#{BS}BINW#{BS}DOS4GW.EXE > NUL", error_check: false)
+            end
           end
-        end
 
-        ver_out = +""
-        comm.execute("VER", error_check: false) { |_t, data| ver_out << data }
-        detail_cb.call("    FreeDOS guest verified: #{ver_out.strip}")
-      ensure
-        comm.send(:close_socket) if own_comm && comm.respond_to?(:close_socket, true)
+          ver_out = +""
+          comm.execute("VER", error_check: false) { |_t, data| ver_out << data }
+          ver_line = ver_out.lines.map(&:strip).reject(&:empty?).first || "FreeDOS #{dos_version}"
+          detail_cb.call("    FreeDOS guest verified: #{ver_line}")
+          return_ver_output ? ver_line : true
+        ensure
+          comm.send(:close_socket) if own_comm && comm.respond_to?(:close_socket, true)
+        end
       end
-      true
     else
       false
     end
@@ -575,7 +607,7 @@ module DosOpenWatcomCI
       }
     SOURCE
 
-    File.write(File.join(project_dir, "tests", "test_add.c"), <<~TEST_ADD)
+    File.write(File.join(project_dir, "tests", "test_add.c"), <<~'TEST_ADD')
       #include <stdio.h>
       #include "dosmath.h"
 
@@ -584,16 +616,16 @@ module DosOpenWatcomCI
           int fact = dosmath_factorial(5);
           char buf[64];
           sprintf(buf, "%d:%d", sum, fact);
-          printf("DOS OpenWatcom CTest [test_add]: %s#{NL}", buf);
+          printf("DOS OpenWatcom CTest [test_add]: %s\n", buf);
           if (sum != 42 || fact != 120) {
-              fprintf(stderr, "Assertion failed: expected sum=42, fact=120#{NL}");
+              fprintf(stderr, "Assertion failed: expected sum=42, fact=120\n");
               return 1;
           }
           return 0;
       }
     TEST_ADD
 
-    File.write(File.join(project_dir, "tests", "test_mul.c"), <<~TEST_MUL)
+    File.write(File.join(project_dir, "tests", "test_mul.c"), <<~'TEST_MUL')
       #include <stdio.h>
       #include <stdlib.h>
       #include "dosmath.h"
@@ -603,9 +635,9 @@ module DosOpenWatcomCI
           int b = (argc > 2) ? atoi(argv[2]) : 7;
           int expected = (argc > 3) ? atoi(argv[3]) : 42;
           int prod = dosmath_mul(a, b);
-          printf("DOS OpenWatcom CTest [test_mul]: %d * %d = %d (expected %d)#{NL}", a, b, prod, expected);
+          printf("DOS OpenWatcom CTest [test_mul]: %d * %d = %d (expected %d)\n", a, b, prod, expected);
           if (prod != expected) {
-              fprintf(stderr, "Assertion failed: %d != %d#{NL}", prod, expected);
+              fprintf(stderr, "Assertion failed: %d != %d\n", prod, expected);
               return 1;
           }
           return 0;
@@ -675,7 +707,7 @@ module DosOpenWatcomCI
     compat_header   = File.join(work_dir, "openwatcom_compat.h")
     legacy_shims    = enable_legacy_16bit_shims?(project_dir, is_16bit)
 
-    File.write(compat_header, <<~'COMPAT_H')
+    write_file_if_changed!(compat_header, <<~'COMPAT_H')
       #ifndef OPENWATCOM_COMPAT_H
       #define OPENWATCOM_COMPAT_H
 
@@ -864,14 +896,14 @@ module DosOpenWatcomCI
       wcl_wrapper   = File.join(wrap_dir, File.basename(real_wcl16))
       wlink_wrapper = File.join(wrap_dir, File.basename(real_wlink16))
 
-      File.write(
+      write_file_if_changed!(
         wlink_wrapper,
         "#!/usr/bin/env ruby
 # frozen_string_literal: true
 REAL_WLINK16 = #{real_wlink16.inspect}
-" + <<~'RUBY'
-          args = ARGV.flat_map do |arg|
-            if arg =~ /\A(\{?)([A-Za-z0-9_\/\.\-]+?\.c\.obj)(\}?)\z/
+" + <<~'RUBY',
+          expand_token = lambda do |tok|
+            if tok =~ /\A(\{?)([^\s\{\}]+?\.c\.obj)(\}?)\z/
               prefix = Regexp.last_match(1)
               obj    = Regexp.last_match(2)
               suffix = Regexp.last_match(3)
@@ -882,20 +914,32 @@ REAL_WLINK16 = #{real_wlink16.inspect}
               parts[-1] = "#{parts[-1]}#{suffix}"
               parts
             else
-              [arg]
+              [tok]
+            end
+          end
+
+          args = ARGV.flat_map do |arg|
+            if arg.start_with?("@") && File.file?(arg[1..-1].to_s)
+              rsp_path = arg[1..-1]
+              rsp_out  = "#{rsp_path}.expanded"
+              expanded = File.read(rsp_path).split(/\s+/).reject(&:empty?).flat_map { |t| expand_token.call(t) }
+              File.write(rsp_out, expanded.join(" "))
+              ["@#{rsp_out}"]
+            else
+              expand_token.call(arg)
             end
           end
           exit(system(REAL_WLINK16, *args) ? 0 : 1)
         RUBY
+        mode: 0o755
       )
-      FileUtils.chmod(0o755, wlink_wrapper)
 
-      File.write(
+      write_file_if_changed!(
         wcl_wrapper,
         "#!/usr/bin/env ruby
 # frozen_string_literal: true
 REAL_WCL16 = #{real_wcl16.inspect}
-" + <<~'RUBY'
+" + <<~'RUBY',
           require "fileutils"
           require "tmpdir"
 
@@ -961,6 +1005,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
                 base_args.delete_at([fo_idx, c_idx].min)
                 base_args.unshift("-i=#{src_dir}")
                 base_args << "-d0"
+                base_args << "-wcd=202"
 
                 exit(1) unless system(REAL_WCL16, *base_args, "-fo=#{fo_path}", p1_c)
                 exit(system(REAL_WCL16, *base_args, "-fo=#{p2_obj}", p2_c) ? 0 : 1)
@@ -982,22 +1027,23 @@ REAL_WCL16 = #{real_wcl16.inspect}
 
           exit(system(REAL_WCL16, *args) ? 0 : 1)
         RUBY
+        mode: 0o755
       )
-      FileUtils.chmod(0o755, wcl_wrapper)
       bin_path = "#{wrap_dir}#{File::PATH_SEPARATOR}#{bin_path}"
     end
 
     ci_helper_rb = File.expand_path(__FILE__).gsub(BS, "/")
-    File.write(emulator_script, <<~RUBY)
+    emulator_body = <<~RUBY
       #!/usr/bin/env ruby
       # frozen_string_literal: true
       #
       # Unified CMake CMAKE_CROSSCOMPILING_EMULATOR for FreeDOS and Microsoft MS-DOS
       # (1.25, 2.0, 4.0) Vagrant and Headless QEMU guests.
       # Uploads the compiled DOS .exe binary into the running DOS VM over the Bento
-      # COM1 Telnet/Serial bridge using SERGET.COM, executes it (16-bit real mode or
-      # 32-bit Protected Mode via DOS32A.EXE across FreeDOS and MS-DOS 1.25/2.0/4.0),
-      # streams stdout/stderr to CTest, and exits with the resolved DOS exit code.
+      # COM1 UnixSocket or Telnet/Serial bridge using SERGET.COM (with per-session
+      # binary upload deduplication and transient socket retry backoff), executes it
+      # (16-bit real mode or 32-bit Protected Mode via DOS32A.EXE), streams stdout,
+      # and exits with the resolved DOS exit code.
 
       require #{ci_helper_rb.inspect}
 
@@ -1007,108 +1053,109 @@ REAL_WCL16 = #{real_wcl16.inspect}
       exe_path = ARGV.shift or abort("Usage: dos_ctest_emulator.rb <DOS_EXE> [args...]")
       exe_args = ARGV.join(" ")
 
-      dos_flavor  = (ENV["DOS_FLAVOR"] || "freedos").downcase
-      dos_version = ENV["DOS_VERSION"] || (dos_flavor == "msdos" ? "4.0" : "1.3")
-      target_arch = (ENV["DOS_TARGET_ARCH"] || "I86").upcase
-      serial_host = ENV["DOS_SERIAL_HOST"] || ENV["MSDOS_SERIAL_HOST"] || ENV["FREEDOS_SERIAL_HOST"] || "127.0.0.1"
-      serial_port = (ENV["DOS_SERIAL_PORT"] || ENV["MSDOS_SERIAL_PORT"] || ENV["FREEDOS_SERIAL_PORT"] || (dos_flavor == "msdos" ? "2324" : "2323")).to_i
+      dos_flavor    = (ENV["DOS_FLAVOR"] || "freedos").downcase
+      dos_version   = ENV["DOS_VERSION"] || (dos_flavor == "msdos" ? "4.0" : "1.3")
+      target_arch   = (ENV["DOS_TARGET_ARCH"] || "I86").upcase
+      serial_host   = ENV["DOS_SERIAL_HOST"] || ENV["MSDOS_SERIAL_HOST"] || ENV["FREEDOS_SERIAL_HOST"] || "127.0.0.1"
+      serial_port   = (ENV["DOS_SERIAL_PORT"] || ENV["MSDOS_SERIAL_PORT"] || ENV["FREEDOS_SERIAL_PORT"] || (dos_flavor == "msdos" ? "2324" : "2323")).to_i
+      serial_socket = ENV["DOS_SERIAL_SOCKET"]
+      upload_cache  = ENV["DOS_UPLOAD_CACHE_FILE"]
 
       base = File.basename(exe_path, ".*").upcase.gsub(/[^A-Z0-9_]/, "")
       base = base.length > 8 ? "\#{base[0, 6]}\#{base[-2, 2]}" : base[0, 8]
       base = "DOSTEST" if base.empty?
 
-      if dos_flavor == "msdos"
-        require "bento/vagrant_msdos"
-        cfg = Bento::VagrantMsdos::Config.new
-        cfg.host = serial_host
-        cfg.port = serial_port
-        cfg.dos_version = dos_version
-        cfg.finalize!
-
-        vm   = Struct.new(:communicator, :guest).new(:msdos, :msdos)
-        conf = Struct.new(:vm, :msdos).new(vm, cfg)
-        mach = Struct.new(:config, :data_dir).new(conf, nil)
-        comm = Bento::VagrantMsdos::Communicator.new(mach)
+      exit_status = DosOpenWatcomCI.with_communicator_retries do
+        comm = DosOpenWatcomCI.build_dos_communicator(
+          dos_flavor: dos_flavor.to_sym,
+          dos_version: dos_version,
+          serial_host: serial_host,
+          serial_port: serial_port,
+          serial_socket: serial_socket
+        )
 
         begin
-          is_v4   = dos_version.to_s.start_with?("4")
-          dos_exe = is_v4 ? "C:\#{BS}TEMP\#{BS}\#{base}.EXE" : "C:\#{BS}\#{base}.EXE"
-          comm.fast_upload_file!(exe_path, dos_exe)
+          if dos_flavor == "msdos"
+            is_v4   = dos_version.to_s.start_with?("4")
+            dos_exe = is_v4 ? "C:\#{BS}TEMP\#{BS}\#{base}.EXE" : "C:\#{BS}\#{base}.EXE"
+            DosOpenWatcomCI.cached_upload_dos_binary!(
+              comm,
+              exe_path,
+              dos_exe,
+              cache_file: upload_cache,
+              delete_previous_root_exe: !is_v4
+            )
 
-          cmd_exe = is_v4 ? dos_exe : "\#{base}.EXE"
-          if target_arch == "I386"
-            dos32a_bin = is_v4 ? "C:\#{BS}BENTO\#{BS}DOS32A.EXE" : "DOS32A.EXE"
-            cmd_token  = "\#{dos32a_bin} \#{cmd_exe}"
+            cmd_exe = is_v4 ? dos_exe : "\#{base}.EXE"
+            if target_arch == "I386"
+              dos32a_bin = is_v4 ? "C:\#{BS}BENTO\#{BS}DOS32A.EXE" : "DOS32A.EXE"
+              cmd_token  = "\#{dos32a_bin} \#{cmd_exe}"
+            else
+              cmd_token  = cmd_exe
+            end
+            dos_cmd = exe_args.empty? ? cmd_token : "\#{cmd_token} \#{exe_args}"
+
+            out_lines = []
+            code = comm.execute(dos_cmd, error_check: false) do |_type, data|
+              out_lines << data
+              $stdout.print(data)
+              $stdout.flush
+            end
+
+            full_out = out_lines.join
+            if full_out.match?(%r{^FAIL\s+\w+|Assertion failed|Program too big|DOS/32A fatal|DOS/32A run-time}i)
+              code = 1
+            end
+
+            if !is_v4 && (upload_cache.nil? || upload_cache.strip.empty?)
+              comm.execute("DEL \#{base}.EXE", error_check: false)
+            end
+            code.to_i
           else
-            cmd_token  = cmd_exe
+            dos_exe = "C:\#{BS}TEMP\#{BS}\#{base}.EXE"
+            DosOpenWatcomCI.cached_upload_dos_binary!(
+              comm,
+              exe_path,
+              dos_exe,
+              cache_file: upload_cache,
+              delete_previous_root_exe: false
+            )
+
+            dos_cmd = exe_args.empty? ? dos_exe : "\#{dos_exe} \#{exe_args}"
+            if target_arch == "I386"
+              dos_cmd = "C:\#{BS}BENTO\#{BS}DOS32A.EXE \#{dos_cmd}"
+            end
+
+            out_lines = []
+            code = comm.execute(dos_cmd, error_check: false) do |_type, data|
+              out_lines << data
+              $stdout.print(data)
+              $stdout.flush
+            end
+            full_out = out_lines.join
+            if full_out.match?(%r{^FAIL\s+\w+|Assertion failed|DOS/32A fatal|DOS/32A run-time}i)
+              code = 1
+            end
+            code.to_i
           end
-          dos_cmd = exe_args.empty? ? cmd_token : "\#{cmd_token} \#{exe_args}"
-
-          out_lines = []
-          exit_code = comm.execute(dos_cmd, error_check: false) do |_type, data|
-            out_lines << data
-            $stdout.print(data)
-            $stdout.flush
-          end
-
-          full_out = out_lines.join
-          if full_out.match?(%r{^FAIL\s+\w+|Assertion failed|Program too big|DOS/32A fatal|DOS/32A run-time}i)
-            exit_code = 1
-          end
-
-          comm.execute("DEL \#{base}.EXE", error_check: false) unless is_v4
-          exit(exit_code.to_i)
-        ensure
-          comm.send(:close_socket) if comm.respond_to?(:close_socket, true)
-        end
-      else
-        require "bento/vagrant_freedos"
-        cfg = Bento::VagrantFreedos::Config.new
-        cfg.host = serial_host
-        cfg.port = serial_port
-        cfg.finalize!
-
-        vm   = Struct.new(:communicator, :guest).new(:freedos, :freedos)
-        conf = Struct.new(:vm, :freedos).new(vm, cfg)
-        mach = Struct.new(:config, :data_dir).new(conf, nil)
-        comm = Bento::VagrantFreedos::Communicator.new(mach)
-
-        begin
-          dos_exe = "C:\#{BS}TEMP\#{BS}\#{base}.EXE"
-          comm.fast_upload_file!(exe_path, dos_exe)
-
-          dos_cmd = exe_args.empty? ? dos_exe : "\#{dos_exe} \#{exe_args}"
-          if target_arch == "I386"
-            dos_cmd = "C:\#{BS}BENTO\#{BS}DOS32A.EXE \#{dos_cmd}"
-          end
-
-          out_lines = []
-          exit_code = comm.execute(dos_cmd, error_check: false) do |_type, data|
-            out_lines << data
-            $stdout.print(data)
-            $stdout.flush
-          end
-          full_out = out_lines.join
-          if full_out.match?(%r{^FAIL\s+\w+|Assertion failed|DOS/32A fatal|DOS/32A run-time}i)
-            exit_code = 1
-          end
-          exit(exit_code.to_i)
         ensure
           comm.send(:close_socket) if comm.respond_to?(:close_socket, true)
         end
       end
+
+      exit(exit_status)
     RUBY
-    FileUtils.chmod(0o755, emulator_script)
+    write_file_if_changed!(emulator_script, emulator_body, mode: 0o755)
 
     legacy_emulator = File.join(work_dir, "freedos_ctest_emulator.rb")
-    FileUtils.cp(emulator_script, legacy_emulator) unless emulator_script == legacy_emulator
+    write_file_if_changed!(legacy_emulator, emulator_body, mode: 0o755) unless emulator_script == legacy_emulator
 
     shim_flag  = legacy_shims ? " -DDOS_OW_LEGACY_16BIT_SHIMS=1" : ""
     arch_flags = is_16bit ? " -mm -zm -zc -zt=128" : " -mf"
     link_flags = is_16bit ? 'string(APPEND CMAKE_EXE_LINKER_FLAGS_INIT " option stack=16384")' : 'string(APPEND CMAKE_EXE_LINKER_FLAGS_INIT " option stack=65536")'
 
     toolchain_file = File.join(work_dir, "dos_openwatcom_toolchain.cmake")
-    File.write(toolchain_file, <<~CMAKE)
+    toolchain_body = <<~CMAKE
       set(CMAKE_SYSTEM_NAME DOS)
       set(CMAKE_SYSTEM_PROCESSOR #{is_16bit ? "I86" : "I386"})
 
@@ -1152,9 +1199,10 @@ REAL_WCL16 = #{real_wcl16.inspect}
 
       set(CMAKE_CROSSCOMPILING_EMULATOR #{RbConfig.ruby.gsub(BS, "/").inspect} #{emulator_script.gsub(BS, "/").inspect})
     CMAKE
+    write_file_if_changed!(toolchain_file, toolchain_body)
 
     legacy_toolchain = File.join(work_dir, "freedos_openwatcom_toolchain.cmake")
-    FileUtils.cp(toolchain_file, legacy_toolchain) unless toolchain_file == legacy_toolchain
+    write_file_if_changed!(legacy_toolchain, toolchain_body) unless toolchain_file == legacy_toolchain
 
     [toolchain_file, emulator_script, bin_path]
   end
@@ -1162,7 +1210,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
   #
   # Builds the `cmake -S ... -B ...` configure argument array, forwarding shared
   # `c-ci` inputs (`build_type`, `project_name`, `auto_test_flag`,
-  # `cmake_configure_flags`, and `msdos_cmake_configure_flags`).
+  # `cmake_configure_flags`, `msdos_cmake_configure_flags`, and `generator`).
   #
   # @param [String] project_dir Source CMake project directory.
   # @param [String] build_dir Build output directory.
@@ -1172,6 +1220,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
   # @param [Boolean] auto_test_flag Whether to inject `-D<PROJECT>_TESTING=ON`.
   # @param [String, nil] cmake_configure_flags Extra shared CMake configure flags string.
   # @param [String, nil] msdos_cmake_configure_flags Extra MS-DOS-specific CMake configure flags string.
+  # @param [String, nil] generator Optional CMake generator override (defaults to `"Watcom WMake"`).
   # @return [Array<String>] Complete `cmake` configure CLI arguments.
   #
   def build_cmake_configure_args(
@@ -1182,13 +1231,15 @@ REAL_WCL16 = #{real_wcl16.inspect}
     project_name: nil,
     auto_test_flag: true,
     cmake_configure_flags: nil,
-    msdos_cmake_configure_flags: nil
+    msdos_cmake_configure_flags: nil,
+    generator: nil
   )
     resolved_type = (build_type && !build_type.strip.empty?) ? build_type.strip : (ENV["DOS_BUILD_TYPE"] || "Debug")
+    resolved_gen  = (generator && !generator.strip.empty?) ? generator.strip : "Watcom WMake"
     args = [
       "-S", project_dir,
       "-B", build_dir,
-      "-G", "Watcom WMake",
+      "-G", resolved_gen,
       "-DCMAKE_TOOLCHAIN_FILE=#{toolchain_file}",
       "-DCMAKE_BUILD_TYPE=#{resolved_type}",
       "-DBUILD_SHARED_LIBS=OFF",
@@ -1215,9 +1266,9 @@ REAL_WCL16 = #{real_wcl16.inspect}
   end
 
   #
-  # Runs the complete scripted CMake configure (`cmake -G "Watcom WMake"`),
-  # build (`cmake --build`), and test (`ctest --output-on-failure`) workflow
-  # against the running FreeDOS or MS-DOS guest.
+  # Runs the complete scripted CMake configure, incremental Ninja/WMake build,
+  # and CTest execution workflow against a running FreeDOS or MS-DOS guest using
+  # per-repository isolated build directories.
   #
   # @param [Object, nil] machine Optional Vagrant machine instance (for UI logging).
   # @param [String] base_dir Directory containing the Vagrantfile or build workspace.
@@ -1228,6 +1279,8 @@ REAL_WCL16 = #{real_wcl16.inspect}
   # @param [String, nil] project_dir_override Optional path to the CMake project to build/test.
   # @param [String, nil] target_arch_override Optional target architecture (`"I86"` or `"I386"`).
   # @param [String, nil] bento_dir Optional path to a `bento` repository checkout.
+  # @param [String, nil] serial_socket Optional Unix domain socket path overriding TCP.
+  # @param [String, nil] upload_cache_file Optional per-VM binary upload deduplication cache file.
   # @return [Boolean] True if configure, build, and CTest all succeed.
   #
   def run_cmake_ctest_example!(
@@ -1239,7 +1292,9 @@ REAL_WCL16 = #{real_wcl16.inspect}
     dos_version: "4.0",
     project_dir_override: nil,
     target_arch_override: nil,
-    bento_dir: nil
+    bento_dir: nil,
+    serial_socket: nil,
+    upload_cache_file: nil
   )
     log_info = lambda do |msg|
       if machine && machine.respond_to?(:ui)
@@ -1257,131 +1312,31 @@ REAL_WCL16 = #{real_wcl16.inspect}
       end
     end
 
-    bento_lib   = load_bento_plugins!(bento_dir)
-    watcom_root = ensure_host_openwatcom!(base_dir, log_info: log_info)
     target_arch = (target_arch_override || ENV["DOS_TARGET_ARCH"] || "I86").upcase
-    unless %w[I86 I386].include?(target_arch)
-      raise "Unsupported DOS_TARGET_ARCH '#{target_arch}' (expected I86 or I386)"
-    end
+    raw_proj    = project_dir_override || ENV["CMAKE_PROJECT_DIR"]
 
-    provision_dos_guest!(
-      watcom_root,
-      serial_host,
-      serial_port,
+    compiled = compile_dos_project!(
+      project_dir: raw_proj,
+      target_arch: target_arch,
+      base_dir: base_dir,
+      bento_dir: bento_dir,
+      dos_flavor: dos_flavor,
+      log_info: log_info
+    )
+
+    execute_ctest_on_dos_vm!(
+      compiled: compiled,
       dos_flavor: dos_flavor,
       dos_version: dos_version,
-      upload_dos32a: (target_arch == "I386"),
+      serial_host: serial_host,
+      serial_port: serial_port,
+      serial_socket: serial_socket,
+      upload_cache_file: upload_cache_file,
       machine: machine,
+      provision_guest: true,
       log_info: log_info,
       log_detail: log_detail
     )
-
-    flavor_tag  = dos_flavor == :msdos ? "msdos_#{dos_version.tr('.', '_')}" : "freedos"
-    work_root   = (ENV["DOS_WORK_DIR"] && !ENV["DOS_WORK_DIR"].strip.empty?) ? ENV["DOS_WORK_DIR"].strip : File.join(base_dir, ".vagrant")
-    work_dir    = File.join(work_root, "#{flavor_tag}_cmake_example")
-    raw_proj    = project_dir_override || ENV["CMAKE_PROJECT_DIR"]
-    project_dir = if raw_proj && !raw_proj.strip.empty?
-                    File.expand_path(raw_proj, base_dir)
-                  else
-                    sample_dir = File.join(work_dir, "sample_project")
-                    generate_sample_cmake_project!(sample_dir)
-                    sample_dir
-                  end
-    proj_slug = File.basename(project_dir).gsub(/[^A-Za-z0-9_]/, "_")
-    build_dir = File.join(work_dir, "build_#{proj_slug}_#{target_arch.downcase}")
-    FileUtils.rm_rf(build_dir)
-    FileUtils.mkdir_p(build_dir)
-
-    toolchain_file, _emulator, bin_path = write_cmake_toolchain_and_emulator!(
-      work_dir,
-      watcom_root,
-      serial_host,
-      serial_port,
-      target_arch: target_arch,
-      dos_flavor: dos_flavor,
-      dos_version: dos_version,
-      project_dir: project_dir
-    )
-
-    clean_path = ENV["PATH"].to_s.split(File::PATH_SEPARATOR).reject { |p| p.include?("/opt/vagrant") }.join(File::PATH_SEPARATOR)
-    env_vars = {
-      "WATCOM"              => watcom_root,
-      "INCLUDE"             => File.join(watcom_root, "h"),
-      "EDPATH"              => File.join(watcom_root, "eddat"),
-      "WIPFC"               => File.join(watcom_root, "wipfc"),
-      "PATH"                => "#{bin_path}#{File::PATH_SEPARATOR}#{clean_path}",
-      "DOS_FLAVOR"          => dos_flavor.to_s,
-      "DOS_VERSION"         => dos_version.to_s,
-      "DOS_SERIAL_HOST"     => serial_host,
-      "DOS_SERIAL_PORT"     => serial_port.to_s,
-      "FREEDOS_SERIAL_HOST" => serial_host,
-      "FREEDOS_SERIAL_PORT" => serial_port.to_s,
-      "MSDOS_SERIAL_HOST"   => serial_host,
-      "MSDOS_SERIAL_PORT"   => serial_port.to_s,
-      "DOS_TARGET_ARCH"     => target_arch,
-      "BENTO_LIB_DIR"       => bento_lib || File.expand_path("../../bento/lib", __dir__),
-      "CFLAGS"              => nil,
-      "CXXFLAGS"            => nil,
-      "LDFLAGS"             => nil,
-      "RUBYLIB"             => nil,
-      "GEM_HOME"            => nil,
-      "GEM_PATH"            => nil,
-      "BUNDLE_GEMFILE"      => nil
-    }
-
-    disable_inherit = (ENV["DOS_DISABLE_ENV_INHERITANCE"] || "false").downcase == "true"
-    if disable_inherit
-      %w[HOME TEMP TMP TMPDIR USER SYSTEMROOT COMSPEC].each do |keep_key|
-        env_vars[keep_key] = ENV[keep_key] if ENV[keep_key]
-      end
-    end
-
-    extra_env_json = ENV["DOS_EXTRA_ENV_JSON"]
-    if extra_env_json && !extra_env_json.strip.empty? && extra_env_json.strip != "{}"
-      parsed_env = JSON.parse(extra_env_json)
-      if parsed_env.is_a?(Hash)
-        parsed_env.each do |k, v|
-          key_s = k.to_s
-          next if %w[PATH WATCOM INCLUDE EDPATH WIPFC CFLAGS CXXFLAGS LDFLAGS].include?(key_s)
-
-          env_vars[key_s] = v.nil? ? nil : v.to_s
-        end
-      end
-    end
-
-    auto_flag_enabled = (ENV["DOS_AUTO_TEST_FLAG"] || "true").downcase != "false"
-    cfg_args = build_cmake_configure_args(
-      project_dir: project_dir,
-      build_dir: build_dir,
-      toolchain_file: toolchain_file,
-      build_type: ENV["DOS_BUILD_TYPE"],
-      project_name: ENV["DOS_PROJECT_NAME"],
-      auto_test_flag: auto_flag_enabled,
-      cmake_configure_flags: ENV["DOS_CMAKE_CONFIGURE_FLAGS"],
-      msdos_cmake_configure_flags: (dos_flavor == :msdos ? ENV["DOS_MSDOS_CMAKE_CONFIGURE_FLAGS"] : nil)
-    )
-
-    sys_opts = disable_inherit ? { unsetenv_others: true } : {}
-    os_label = dos_flavor == :msdos ? "MS-DOS #{dos_version}" : "FreeDOS"
-    log_info.call("==> [CMake+OpenWatcom] Configuring DOS (#{target_arch}) project '#{project_dir}' for #{os_label} in #{build_dir}...")
-    cfg_ok = system(env_vars, "cmake", *cfg_args, **sys_opts)
-    raise "CMake configuration with OpenWatcom failed!" unless cfg_ok
-
-    build_extra = Shellwords.split(ENV["DOS_CMAKE_BUILD_FLAGS"].to_s)
-    log_info.call("==> [CMake+OpenWatcom] Compiling DOS (#{target_arch}) binaries with OpenWatcom (wmake / wcl)...")
-    bld_ok = system(env_vars, "cmake", "--build", build_dir, *build_extra, **sys_opts)
-    raise "CMake build with OpenWatcom failed!" unless bld_ok
-
-    if machine && machine.respond_to?(:communicate) && machine.communicate.respond_to?(:close_socket, true)
-      machine.communicate.send(:close_socket)
-    end
-
-    log_info.call("==> [CTest+#{os_label}] Uploading and executing DOS (#{target_arch}) test suite inside #{os_label} VM via CTest...")
-    tst_ok = system(env_vars, "ctest", "--test-dir", build_dir, "--output-on-failure", "-V", **sys_opts)
-    raise "CTest execution inside #{os_label} failed!" unless tst_ok
-
-    log_info.call("==> [CTest+#{os_label}] All OpenWatcom DOS (#{target_arch}) CTest suites passed on #{os_label}!")
-    true
   end
 
   #
@@ -2147,8 +2102,9 @@ REAL_WCL16 = #{real_wcl16.inspect}
 
   #
   # Builds (if not already cached) and returns the base `.qcow2` disk image for
-  # the requested FreeDOS or MS-DOS version inside `bento_dir/builds/`, using
-  # `hdiutil` on macOS and unprivileged `mtools` + Stage 1 QEMU on Linux/Windows.
+  # the requested FreeDOS or MS-DOS version inside `bento_dir/builds/` under an
+  # exclusive advisory lockfile, using `hdiutil` on macOS and unprivileged
+  # `mtools` + Stage 1 QEMU on Linux/Windows.
   #
   # @param [String, nil] bento_dir Optional path to `bento` checkout.
   # @param [Symbol] dos_flavor `:msdos` or `:freedos`.
@@ -2162,24 +2118,34 @@ REAL_WCL16 = #{real_wcl16.inspect}
     if dos_flavor == :msdos
       norm_ver = (dos_version.to_s == "4.00") ? "4.0" : dos_version.to_s
       qcow2    = File.join(root, "builds", "msdos-#{norm_ver}.qcow2")
-      unless File.exist?(qcow2) && File.size(qcow2) > 65_536
-        unless darwin_hdiutil_available?
-          ensure_msdos4_compiled_mtools!(root)
-          ensure_msdos125_compiled_mtools!(root) if norm_ver == "1.25"
-        end
-        ok = system({ "MSDOS_VERSION" => norm_ver }, "sh", "./msdos-builder.sh", "build", chdir: root)
-        raise "Failed to build MS-DOS #{norm_ver} image via #{root}/msdos-builder.sh" unless ok
+      return qcow2 if File.exist?(qcow2) && File.size(qcow2) > 65_536
 
-        inject_msdos_userland_mtools!(root, norm_ver) unless darwin_hdiutil_available?
+      lock_path = File.join(root, "builds", ".cci_bento_msdos_#{norm_ver.tr('.', '_')}.lock")
+      with_exclusive_file_lock(lock_path, label: "Bento MS-DOS #{norm_ver} base image") do
+        unless File.exist?(qcow2) && File.size(qcow2) > 65_536
+          unless darwin_hdiutil_available?
+            ensure_msdos4_compiled_mtools!(root)
+            ensure_msdos125_compiled_mtools!(root) if norm_ver == "1.25"
+          end
+          ok = system({ "MSDOS_VERSION" => norm_ver }, "sh", "./msdos-builder.sh", "build", chdir: root)
+          raise "Failed to build MS-DOS #{norm_ver} image via #{root}/msdos-builder.sh" unless ok
+
+          inject_msdos_userland_mtools!(root, norm_ver) unless darwin_hdiutil_available?
+        end
       end
       qcow2
     else
       qcow2 = File.join(root, "builds", "freedos-1.3.qcow2")
-      unless File.exist?(qcow2) && File.size(qcow2) > 65_536
-        ok = system("sh", "./freedos-builder.sh", "build", chdir: root)
-        raise "Failed to build FreeDOS image via #{root}/freedos-builder.sh" unless ok
+      return qcow2 if File.exist?(qcow2) && File.size(qcow2) > 65_536
 
-        inject_freedos_agent_mtools!(root) unless darwin_hdiutil_available?
+      lock_path = File.join(root, "builds", ".cci_bento_freedos_1_3.lock")
+      with_exclusive_file_lock(lock_path, label: "Bento FreeDOS 1.3 base image") do
+        unless File.exist?(qcow2) && File.size(qcow2) > 65_536
+          ok = system("sh", "./freedos-builder.sh", "build", chdir: root)
+          raise "Failed to build FreeDOS image via #{root}/freedos-builder.sh" unless ok
+
+          inject_freedos_agent_mtools!(root) unless darwin_hdiutil_available?
+        end
       end
       qcow2
     end
@@ -2187,15 +2153,21 @@ REAL_WCL16 = #{real_wcl16.inspect}
 
   #
   # Boots an ephemeral copy-on-write QEMU VM from the cached Bento DOS `.qcow2`
-  # image without Vagrant, waits for the COM1 serial/telnet agent to become ready,
-  # and returns a session hash containing `:pid_file`, `:serial_port`, and `:overlay_disk`.
+  # image without Vagrant, preferring an isolated per-session Unix domain serial
+  # socket (`-serial unix:...`, or a lockfile-reserved ephemeral TCP port on Windows),
+  # attaching a parent-PID watchdog so orphaned QEMU VMs cannot outlive their caller,
+  # and retrying transient startup contention up to `max_attempts` times.
   #
   # @param [String] work_dir Working directory for ephemeral overlay disk and PID file.
   # @param [String, nil] bento_dir Optional path to `bento` checkout.
   # @param [Symbol] dos_flavor `:msdos` or `:freedos`.
   # @param [String] dos_version Target DOS version (`"1.25"`, `"2.0"`, `"4.0"`, or `"1.3"`).
-  # @param [String] serial_host Bind address for QEMU Telnet serial server.
-  # @param [Integer, nil] serial_port Optional TCP serial port (auto-selected if nil or in use).
+  # @param [String] serial_host Bind address for QEMU Telnet serial server when using TCP.
+  # @param [Integer, nil] serial_port Optional explicit TCP serial port (forces TCP mode when set).
+  # @param [String, nil] serial_socket Optional explicit Unix domain socket path.
+  # @param [Integer, nil] owner_pid Optional parent PID monitored by the orphan-reaping watchdog.
+  # @param [Boolean] attach_sync_disk Whether to format and attach a 16 MB `D:` raw disk.
+  # @param [Integer] max_attempts Maximum startup/bind retry attempts on transient contention.
   # @param [Integer] timeout_sec Maximum seconds to wait for DOS boot readiness.
   # @return [Hash<Symbol, Object>] Active VM session metadata.
   #
@@ -2206,110 +2178,185 @@ REAL_WCL16 = #{real_wcl16.inspect}
     dos_version: "4.0",
     serial_host: "127.0.0.1",
     serial_port: nil,
+    serial_socket: nil,
+    owner_pid: nil,
+    attach_sync_disk: false,
+    max_attempts: 3,
     timeout_sec: 45
   )
+    reap_stale_sessions!
     root       = resolve_bento_dir(bento_dir)
     base_qcow2 = ensure_bento_dos_image!(root, dos_flavor: dos_flavor, dos_version: dos_version)
     qemu_bin   = resolve_qemu_binary
     accel      = resolve_qemu_accel
-    port       = (serial_port && !port_in_use?(serial_host, serial_port)) ? serial_port : find_free_serial_port(serial_host, preferred_port: serial_port || 2324)
+    qemu_img   = ENV["PATH"].to_s.split(File::PATH_SEPARATOR).map { |d| File.join(d, "qemu-img") }.find { |p| File.executable?(p) }
+    eff_owner  = (owner_pid || ENV["DOS_SESSION_OWNER_PID"] || Process.pid).to_i
+    attempts   = [max_attempts.to_i, 1].max
+    tag        = dos_flavor == :msdos ? "msdos_#{dos_version.to_s.tr('.', '_')}" : "freedos"
 
     FileUtils.mkdir_p(work_dir)
-    tag          = dos_flavor == :msdos ? "msdos_#{dos_version.tr('.', '_')}" : "freedos"
-    overlay_disk = File.join(work_dir, "#{tag}_#{port}_c.qcow2")
-    sync_disk    = File.join(work_dir, "#{tag}_#{port}_d.raw")
-    pid_file     = File.join(work_dir, "#{tag}_#{port}_qemu.pid")
+    last_err = nil
 
-    stop_headless_qemu_vm!(pid_file: pid_file) if File.exist?(pid_file)
-    FileUtils.rm_f([overlay_disk, sync_disk, pid_file])
+    attempts.times do |try_idx|
+      use_unix      = !serial_port && (serial_socket || unix_socket_supported?)
+      socket_dir    = Dir.mktmpdir("cci_dos_vm_", short_socket_root)
+      reserved_port = nil
+      eff_port      = 0
+      eff_sock      = nil
 
-    qemu_img = ENV["PATH"].to_s.split(File::PATH_SEPARATOR).map { |d| File.join(d, "qemu-img") }.find { |p| File.executable?(p) }
-    if qemu_img
-      ok = system(qemu_img, "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base_qcow2, overlay_disk)
-      raise "Failed to create ephemeral QCOW2 overlay #{overlay_disk}" unless ok
-    else
-      FileUtils.cp(base_qcow2, overlay_disk)
-    end
-
-    if defined?(Bento::VagrantMsdos::SyncedFolder)
-      Bento::VagrantMsdos::SyncedFolder.new.format_fat16_image(sync_disk, size_mb: 16)
-    else
-      File.binwrite(sync_disk, "\x00".b * (16 * 1024 * 1024))
-    end
-
-    qemu_args = [
-      qemu_bin,
-      "-machine", "pc,accel=#{accel}",
-      "-m", "64M",
-      "-smp", "1",
-      "-rtc", "base=localtime",
-      "-drive", "file=#{overlay_disk},format=qcow2,if=ide,index=0,media=disk",
-      "-drive", "file=#{sync_disk},format=raw,if=ide,index=1,media=disk,cache=writethrough",
-      "-serial", "telnet:#{serial_host}:#{port},server,nowait",
-      "-display", "none",
-      "-daemonize",
-      "-pidfile", pid_file
-    ]
-    ok = system(*qemu_args)
-    raise "Failed to start headless QEMU VM (#{qemu_args.join(' ')})" unless ok
-
-    begin
-      if dos_flavor == :msdos
-        cfg = Bento::VagrantMsdos::Config.new
-        cfg.host = serial_host
-        cfg.port = port
-        cfg.dos_version = (dos_version.to_s == "4.00") ? "4.0" : dos_version.to_s
-        cfg.boot_timeout = timeout_sec
-        cfg.finalize!
-        vm   = Struct.new(:communicator, :guest).new(:msdos, :msdos)
-        conf = Struct.new(:vm, :msdos).new(vm, cfg)
-        mach = Struct.new(:config, :data_dir).new(conf, nil)
-        comm = Bento::VagrantMsdos::Communicator.new(mach)
-        begin
-          raise "Timed out waiting for MS-DOS #{dos_version} serial agent on #{serial_host}:#{port}" unless comm.wait_for_ready(timeout_sec)
-        ensure
-          comm.send(:close_socket) if comm.respond_to?(:close_socket, true)
-        end
+      if use_unix
+        eff_sock = (serial_socket && !serial_socket.to_s.strip.empty?) ? serial_socket.to_s.strip : File.join(socket_dir, "s.sock")
+        FileUtils.mkdir_p(File.dirname(eff_sock))
+        FileUtils.rm_f(eff_sock)
+      elsif serial_port && port_available_to_bind?(serial_host, serial_port.to_i) && !port_reserved_by_live_pid?(serial_port.to_i)
+        eff_port = serial_port.to_i
       else
-        cfg = Bento::VagrantFreedos::Config.new
-        cfg.host = serial_host
-        cfg.port = port
-        cfg.boot_timeout = timeout_sec
-        cfg.finalize!
-        vm   = Struct.new(:communicator, :guest).new(:freedos, :freedos)
-        conf = Struct.new(:vm, :freedos).new(vm, cfg)
-        mach = Struct.new(:config, :data_dir).new(conf, nil)
-        comm = Bento::VagrantFreedos::Communicator.new(mach)
+        reserved_port = reserve_ephemeral_tcp_port(serial_host, owner_pid: eff_owner)
+        eff_port      = reserved_port
+      end
+
+      uid          = use_unix ? File.basename(socket_dir) : eff_port.to_s
+      overlay_disk = File.join(work_dir, "#{tag}_#{uid}_c.qcow2")
+      sync_disk    = attach_sync_disk ? File.join(work_dir, "#{tag}_#{uid}_d.raw") : nil
+      pid_file     = File.join(work_dir, "#{tag}_#{uid}_qemu.pid")
+      upload_cache = File.join(socket_dir, "upload_cache.json")
+
+      stop_headless_qemu_vm!(pid_file: pid_file) if File.exist?(pid_file)
+      FileUtils.rm_f([overlay_disk, sync_disk, pid_file].compact)
+
+      begin
+        if qemu_img
+          ok_img = system(qemu_img, "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", base_qcow2, overlay_disk)
+          raise "Failed to create ephemeral QCOW2 overlay #{overlay_disk}" unless ok_img
+        else
+          FileUtils.cp(base_qcow2, overlay_disk)
+        end
+
+        if sync_disk
+          if defined?(Bento::VagrantMsdos::SyncedFolder)
+            Bento::VagrantMsdos::SyncedFolder.new.format_fat16_image(sync_disk, size_mb: 16)
+          else
+            File.binwrite(sync_disk, "\x00".b * (16 * 1024 * 1024))
+          end
+        end
+
+        qemu_args = [
+          qemu_bin,
+          "-machine", "pc,accel=#{accel}",
+          "-m", "64M",
+          "-smp", "1",
+          "-rtc", "base=localtime",
+          "-drive", "file=#{overlay_disk},format=qcow2,if=ide,index=0,media=disk"
+        ]
+        if sync_disk
+          qemu_args.concat(["-drive", "file=#{sync_disk},format=raw,if=ide,index=1,media=disk,cache=writethrough"])
+        end
+        serial_arg = use_unix ? "unix:#{eff_sock},server,nowait" : "telnet:#{serial_host}:#{eff_port},server,nowait"
+        qemu_args.concat(["-serial", serial_arg, "-display", "none", "-pidfile", pid_file])
+
+        qemu_pid = Process.spawn(*qemu_args, pgroup: true, in: :close, out: File::NULL, err: File::NULL)
+        Process.detach(qemu_pid)
+
+        wait_pid_deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5.0
+        until File.file?(pid_file) || Process.clock_gettime(Process::CLOCK_MONOTONIC) >= wait_pid_deadline
+          break unless pid_alive?(qemu_pid)
+
+          sleep(0.02)
+        end
+        File.write(pid_file, "#{qemu_pid}\n") unless File.file?(pid_file)
+        raise "Headless QEMU VM exited prematurely (#{qemu_args.join(' ')})" unless pid_alive?(qemu_pid)
+
+        meta = {
+          "owner_pid"     => eff_owner,
+          "qemu_pid"      => qemu_pid,
+          "pid_file"      => pid_file,
+          "overlay_disk"  => overlay_disk,
+          "sync_disk"     => sync_disk,
+          "serial_socket" => eff_sock,
+          "reserved_port" => reserved_port
+        }
+        File.write(File.join(socket_dir, "session_meta.json"), JSON.generate(meta))
+
+        cleanup_targets = [overlay_disk, sync_disk, pid_file, eff_sock, socket_dir]
+        cleanup_targets << port_lock_path(reserved_port) if reserved_port
+        watchdog_pid = spawn_parent_watchdog!(
+          owner_pid: eff_owner,
+          qemu_pid: qemu_pid,
+          cleanup_paths: cleanup_targets.compact
+        )
+
+        comm = build_dos_communicator(
+          dos_flavor: dos_flavor,
+          dos_version: dos_version,
+          serial_host: serial_host,
+          serial_port: eff_port,
+          serial_socket: eff_sock,
+          boot_timeout: timeout_sec
+        )
         begin
-          raise "Timed out waiting for FreeDOS serial agent on #{serial_host}:#{port}" unless comm.wait_for_ready(timeout_sec)
+          ep_desc = use_unix ? eff_sock : "#{serial_host}:#{eff_port}"
+          raise "Timed out waiting for #{dos_flavor} #{dos_version} serial agent on #{ep_desc}" unless comm.wait_for_ready(timeout_sec)
         ensure
           comm.send(:close_socket) if comm.respond_to?(:close_socket, true)
         end
+
+        return {
+          pid_file: pid_file,
+          qemu_pid: qemu_pid,
+          watchdog_pid: watchdog_pid,
+          serial_host: serial_host,
+          serial_port: eff_port,
+          serial_socket: eff_sock,
+          transport: use_unix ? "unix_socket" : "telnet",
+          socket_dir: socket_dir,
+          upload_cache_file: upload_cache,
+          reserved_port: reserved_port,
+          overlay_disk: overlay_disk,
+          sync_disk: sync_disk
+        }
+      rescue StandardError => e
+        last_err = e
+        stop_headless_qemu_vm!(
+          pid_file: pid_file,
+          overlay_disk: overlay_disk,
+          sync_disk: sync_disk,
+          serial_socket: eff_sock,
+          socket_dir: socket_dir,
+          watchdog_pid: defined?(watchdog_pid) ? watchdog_pid : nil,
+          reserved_port: reserved_port
+        )
+        raise e if try_idx + 1 >= attempts
+
+        sleep(0.1 * (try_idx + 1))
       end
-    rescue StandardError => e
-      stop_headless_qemu_vm!(pid_file: pid_file, overlay_disk: overlay_disk, sync_disk: sync_disk)
-      raise e
     end
 
-    {
-      pid_file: pid_file,
-      serial_host: serial_host,
-      serial_port: port,
-      overlay_disk: overlay_disk,
-      sync_disk: sync_disk
-    }
+    raise(last_err || "Failed to start headless QEMU VM")
   end
 
   #
-  # Terminates a daemonized headless QEMU VM started by `boot_headless_qemu_vm!`
-  # and removes its temporary overlay disk files.
+  # Terminates a headless QEMU VM started by `boot_headless_qemu_vm!`, stops any
+  # companion parent-liveness watchdog, releases any reserved TCP port lockfile,
+  # and removes its temporary overlay disk and Unix socket directory.
   #
-  # @param [String] pid_file Path to the QEMU `-pidfile`.
+  # @param [String, nil] pid_file Path to the QEMU `-pidfile`.
   # @param [String, nil] overlay_disk Optional ephemeral C: overlay image to delete.
   # @param [String, nil] sync_disk Optional ephemeral D: sync image to delete.
+  # @param [String, nil] serial_socket Optional Unix domain socket file to delete.
+  # @param [String, nil] socket_dir Optional session socket directory to delete.
+  # @param [Integer, nil] watchdog_pid Optional parent-liveness watchdog PID to terminate.
+  # @param [Integer, nil] reserved_port Optional lockfile-reserved TCP port to release.
   # @return [Boolean] True after cleanup completes.
   #
-  def stop_headless_qemu_vm!(pid_file:, overlay_disk: nil, sync_disk: nil)
+  def stop_headless_qemu_vm!(
+    pid_file:,
+    overlay_disk: nil,
+    sync_disk: nil,
+    serial_socket: nil,
+    socket_dir: nil,
+    watchdog_pid: nil,
+    reserved_port: nil
+  )
     if pid_file && File.exist?(pid_file)
       pid = File.read(pid_file).strip.to_i
       if pid.positive?
@@ -2326,8 +2373,20 @@ REAL_WCL16 = #{real_wcl16.inspect}
       end
       FileUtils.rm_f(pid_file)
     end
+
+    if watchdog_pid && watchdog_pid.to_i.positive?
+      begin
+        Process.kill("TERM", watchdog_pid.to_i)
+      rescue Errno::ESRCH, Errno::EPERM
+        nil
+      end
+    end
+
+    release_reserved_tcp_port(reserved_port) if reserved_port
     FileUtils.rm_f(overlay_disk) if overlay_disk
     FileUtils.rm_f(sync_disk) if sync_disk
+    FileUtils.rm_f(serial_socket) if serial_socket
+    FileUtils.rm_rf(socket_dir) if socket_dir && File.exist?(socket_dir)
     true
   end
 end

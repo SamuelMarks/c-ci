@@ -26,6 +26,14 @@ ninja-bin/
 *.bak
 *.rej
 
-# Vagrant & OpenWatcom local state
+# Vagrant & OpenWatcom local state (directories and symlinks)
+.vagrant
 .vagrant/
+.watcom
 .watcom/
+
+# Python test, lint, and coverage caches
+.coverage
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/

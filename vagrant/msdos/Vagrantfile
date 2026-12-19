@@ -76,9 +76,10 @@ selected_ver = "4.0" if selected_ver == "4.00"
 Vagrant.configure("2") do |config|
   config.ssh.insert_key = false
 
-  MSDOS_TARGETS.each do |vm_name, meta|
+  MSDOS_TARGETS.each do |base_vm_name, meta|
     ver = meta[:version]
     is_primary = (ver == selected_ver)
+    vm_name = DosOpenWatcomCI.resolve_vagrant_vm_name(base_vm_name)
 
     config.vm.define vm_name, primary: is_primary, autostart: is_primary do |t|
       t.vm.box = ENV["MSDOS_BOX"] || meta[:box]

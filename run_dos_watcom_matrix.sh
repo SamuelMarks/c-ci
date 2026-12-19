@@ -3,15 +3,19 @@
 # @file run_dos_watcom_matrix.sh
 # @brief Automates the OpenWatcom v2 + CMake + CTest build-and-test matrix across MS-DOS (4.00, 2.0, 1.25) and FreeDOS.
 # @description
-#   Cross-compiles, uploads (via 16-bit 8086 real-mode `SERGET.COM` over COM1),
-#   and executes CMake + CTest test suites across four DOS operating systems:
+#   Compiles each requested `(project, arch)` once incrementally (using parallel
+#   `Ninja` builds inside isolated per-repository `build_msdos_<arch>` directories),
+#   uploads test binaries (with per-VM upload deduplication via `SERGET.COM` over
+#   isolated Unix domain serial sockets or lockfile-reserved TCP ports), and executes
+#   CTest concurrently across four DOS operating systems:
 #     - Microsoft MS-DOS 4.00 (`bento/msdos-4.0`, `I86` 16-bit Real Mode & `I386` 32-bit Protected Mode via `DOS32A.EXE`)
 #     - Microsoft MS-DOS 2.00 (`bento/msdos-2.0`, `I86` 16-bit Real Mode & `I386` 32-bit Protected Mode via patched `DOS32A.EXE`)
 #     - Microsoft MS-DOS 1.25 (`bento/msdos-1.25`, `I86` 16-bit Real Mode & `I386` 32-bit Protected Mode via patched `DOS32A.EXE`)
 #     - FreeDOS 1.3 (`bento/freedos`, `I86` 16-bit Real Mode & `I386` 32-bit Protected Mode via `DOS32A.EXE`)
 #
-#   Supports both Vagrant orchestration mode (`--mode vagrant`) and Vagrant-free
-#   headless QEMU mode (`--mode standalone`, suitable for GitHub Actions and local CI).
+#   Supports both Vagrant orchestration mode (`--mode vagrant`, with optional
+#   per-repo VM isolation via `DOS_VAGRANT_PER_REPO=1`) and Vagrant-free headless
+#   QEMU mode (`--mode standalone`, running OS VMs in parallel by default).
 
 set -e
 
@@ -21,6 +25,8 @@ PROJECT_LIST="${DOS_MATRIX_PROJECTS:-auto}"
 ARCH_LIST="${DOS_MATRIX_ARCH:-all}"
 RUN_MODE="${DOS_MATRIX_MODE:-vagrant}"
 BENTO_DIR_ARG="${BENTO_DIR:-}"
+PARALLEL_VMS="${DOS_PARALLEL_VMS:-1}"
+SMOKE_VM=""
 
 #
 # @function usage
@@ -40,6 +46,9 @@ Options:
   --arch <list>        Comma-separated architectures: I86,I386, or all (default: all)
   --mode <mode>        Execution mode: vagrant or standalone (default: vagrant)
   --bento-dir <path>   Path to bento repository checkout (default: \$BENTO_DIR or ../bento)
+  --parallel-vms       Run standalone OS VMs in parallel (default)
+  --serial-vms         Run standalone OS VMs sequentially
+  --smoke-vm <os>      Boot and tear down a single standalone DOS VM to verify QEMU readiness
   -h, --help           Show this help message and exit
 
 Environment Variables:
@@ -47,6 +56,8 @@ Environment Variables:
   DOS_MATRIX_PROJECTS  Same as --project
   DOS_MATRIX_ARCH      Same as --arch
   DOS_MATRIX_MODE      Same as --mode
+  DOS_PARALLEL_VMS     Set to 0 to disable parallel VM execution in standalone mode
+  DOS_VAGRANT_PER_REPO Set to 1 to isolate Vagrant state and VM names per repository
   BENTO_DIR            Same as --bento-dir
 EOF
 }
@@ -91,6 +102,22 @@ while [ $# -gt 0 ]; do
       ;;
     --bento-dir=*)
       BENTO_DIR_ARG="${1#*=}"
+      shift
+      ;;
+    --parallel-vms)
+      PARALLEL_VMS="1"
+      shift
+      ;;
+    --serial-vms)
+      PARALLEL_VMS="0"
+      shift
+      ;;
+    --smoke-vm)
+      SMOKE_VM="$2"
+      shift 2
+      ;;
+    --smoke-vm=*)
+      SMOKE_VM="${1#*=}"
       shift
       ;;
     -h|--help)
@@ -157,6 +184,8 @@ resolve_bento_dir() {
 
 RESOLVED_BENTO_DIR="$(resolve_bento_dir "$BENTO_DIR_ARG")"
 export BENTO_DIR="$RESOLVED_BENTO_DIR"
+export DOS_SESSION_OWNER_PID="$$"
+export DOS_PARALLEL_VMS="$PARALLEL_VMS"
 
 #
 # @function resolve_project_dir
@@ -182,27 +211,9 @@ resolve_project_dir() {
   return 1
 }
 
-#
-# @function port_is_open
-# @description Checks if a TCP port on 127.0.0.1 is currently accepting connections.
-# @param $1 TCP port number to probe.
-# @return 0 when accepting connections; 1 otherwise.
-#
-port_is_open() {
-  _port="$1"
-  "$RUBY_BIN" -rsocket -e '
-    begin
-      s = TCPSocket.new("127.0.0.1", ARGV[0].to_i)
-      s.close
-      exit 0
-    rescue StandardError
-      exit 1
-    end
-  ' "$_port" >/dev/null 2>&1
-}
-
 SUMMARY_FILE="$(mktemp "${TMPDIR:-/tmp}/dos_matrix_summary.XXXXXX")"
 SESSION_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dos_matrix_vms.XXXXXX")"
+_CLEANED_UP=0
 
 #
 # @function stop_standalone_vm
@@ -218,7 +229,10 @@ stop_standalone_vm() {
       DosOpenWatcomCI.stop_headless_qemu_vm!(
         pid_file: meta["pid_file"],
         overlay_disk: meta["overlay_disk"],
-        sync_disk: meta["sync_disk"]
+        sync_disk: meta["sync_disk"],
+        serial_socket: meta["serial_socket"],
+        socket_dir: meta["socket_dir"],
+        reserved_port: meta["reserved_port"]
       )
     ' "$_sfile" >/dev/null 2>&1 || true
     rm -f "$_sfile"
@@ -227,11 +241,15 @@ stop_standalone_vm() {
 
 #
 # @function cleanup
-# @description Signal/exit trap handler that stops any active standalone QEMU VMs and removes temporary files.
+# @description Idempotent exit and signal trap handler that stops active standalone QEMU VMs and removes temporary files.
 # @param None
 # @return 0 after cleanup completes.
 #
 cleanup() {
+  if [ "$_CLEANED_UP" -eq 1 ]; then
+    return 0
+  fi
+  _CLEANED_UP=1
   if [ -d "$SESSION_DIR" ]; then
     for _sf in "${SESSION_DIR}"/*.json; do
       [ -f "$_sf" ] && stop_standalone_vm "$_sf"
@@ -240,15 +258,15 @@ cleanup() {
   fi
   rm -f "$SUMMARY_FILE"
 }
-trap 'cleanup' INT TERM
+trap 'cleanup' EXIT INT TERM HUP
 
 #
 # @function start_standalone_vm
-# @description Builds (if uncached) and boots an ephemeral Vagrant-free QEMU VM for the target DOS OS, printing its TCP serial port.
+# @description Builds (if uncached) and boots an ephemeral Vagrant-free QEMU VM for the target DOS OS, printing its serial endpoint.
 # @param $1 Canonical OS target (`freedos`, `msdos-4.0`, `msdos-2.0`, or `msdos-1.25`).
 # @param $2 DOS flavor (`freedos` or `msdos`).
 # @param $3 Normalized DOS version (`1.3`, `4.0`, `2.0`, or `1.25`).
-# @return 0 and prints the bound TCP serial port on stdout; non-zero on failure.
+# @return 0 and prints the bound serial port on stdout; non-zero on failure.
 #
 start_standalone_vm() {
   _os_tag="$1"
@@ -278,227 +296,64 @@ start_standalone_vm() {
   "$RUBY_BIN" -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["serial_port"]' "$_sfile"
 }
 
-#
-# @function ensure_target_vm
-# @description Ensures the requested DOS VM is running (via Vagrant in `vagrant` mode or headless QEMU in `standalone` mode) and prints its serial port.
-# @param $1 Canonical OS target (`freedos`, `msdos-4.0`, `msdos-2.0`, or `msdos-1.25`).
-# @param $2 DOS flavor (`freedos` or `msdos`).
-# @param $3 Normalized DOS version (`1.3`, `4.0`, `2.0`, or `1.25`).
-# @return 0 and prints the TCP serial port on stdout; 1 on failure.
-#
-ensure_target_vm() {
-  _os="$1"
-  _flavor="$2"
-  _ver="$3"
-
-  if [ "$RUN_MODE" = "standalone" ]; then
-    start_standalone_vm "$_os" "$_flavor" "$_ver"
-    return $?
-  fi
-
-  case "$_os" in
-    freedos)
-      _vdir="${SCRIPT_DIR}/vagrant/freedos"
-      _vm="freedos"
-      _pfile="${_vdir}/.vagrant/freedos_serial_port"
-      _defport="2323"
-      ;;
-    msdos-4.0)
-      _vdir="${SCRIPT_DIR}/vagrant/msdos"
-      _vm="msdos_40"
-      _pfile="${_vdir}/.vagrant/msdos_40_serial_port"
-      _defport="2324"
-      ;;
-    msdos-2.0)
-      _vdir="${SCRIPT_DIR}/vagrant/msdos"
-      _vm="msdos_20"
-      _pfile="${_vdir}/.vagrant/msdos_20_serial_port"
-      _defport="2326"
-      ;;
-    msdos-1.25)
-      _vdir="${SCRIPT_DIR}/vagrant/msdos"
-      _vm="msdos_125"
-      _pfile="${_vdir}/.vagrant/msdos_125_serial_port"
-      _defport="2325"
-      ;;
-    *)
-      echo "Error: Unsupported OS target '${_os}'" >&2
-      return 1
-      ;;
+if [ -n "$SMOKE_VM" ]; then
+  case "$SMOKE_VM" in
+    freedos) _sm_tag="freedos"; _sm_fl="freedos"; _sm_ver="1.3" ;;
+    msdos-4.0|4.0|4.00) _sm_tag="msdos-4.0"; _sm_fl="msdos"; _sm_ver="4.0" ;;
+    msdos-2.0|2.0|2.00) _sm_tag="msdos-2.0"; _sm_fl="msdos"; _sm_ver="2.0" ;;
+    msdos-1.25|1.25) _sm_tag="msdos-1.25"; _sm_fl="msdos"; _sm_ver="1.25" ;;
+    *) echo "Error: Unsupported --smoke-vm target '${SMOKE_VM}'" >&2; exit 1 ;;
   esac
+  start_standalone_vm "$_sm_tag" "$_sm_fl" "$_sm_ver"
+  stop_standalone_vm "${SESSION_DIR}/${_sm_tag}.json"
+  cleanup
+  exit 0
+fi
 
-  _port="$_defport"
-  if [ -f "$_pfile" ]; then
-    _saved="$(tr -d '[:space:]' < "$_pfile")"
-    if [ -n "$_saved" ]; then
-      _port="$_saved"
-    fi
-  fi
-
-  if ! port_is_open "$_port"; then
-    (cd "$_vdir" && vagrant up "$_vm" >&2)
-    if [ -f "$_pfile" ]; then
-      _saved="$(tr -d '[:space:]' < "$_pfile")"
-      if [ -n "$_saved" ]; then
-        _port="$_saved"
-      fi
-    fi
-  fi
-
-  echo "$_port"
-}
-
-OVERALL_RC=0
-_os_rem="${OS_LIST},"
-
-while [ -n "$_os_rem" ]; do
-  os_target="${_os_rem%%,*}"
-  _os_rem="${_os_rem#*,}"
-  [ -z "$os_target" ] && continue
-
-  case "$os_target" in
-    freedos)
-      os_target="freedos"
-      dos_flavor="freedos"
-      dos_ver="1.3"
-      vagrant_dir="${SCRIPT_DIR}/vagrant/freedos"
-      vm_name="freedos"
-      ;;
-    msdos-4.0|msdos-4.00|4.0)
-      os_target="msdos-4.0"
-      dos_flavor="msdos"
-      dos_ver="4.0"
-      vagrant_dir="${SCRIPT_DIR}/vagrant/msdos"
-      vm_name="msdos_40"
-      ;;
-    msdos-2.0|msdos-2.00|2.0)
-      os_target="msdos-2.0"
-      dos_flavor="msdos"
-      dos_ver="2.0"
-      vagrant_dir="${SCRIPT_DIR}/vagrant/msdos"
-      vm_name="msdos_20"
-      ;;
-    msdos-1.25|1.25)
-      os_target="msdos-1.25"
-      dos_flavor="msdos"
-      dos_ver="1.25"
-      vagrant_dir="${SCRIPT_DIR}/vagrant/msdos"
-      vm_name="msdos_125"
-      ;;
-    *)
-      echo "Error: Unknown OS target '$os_target'" >&2
-      exit 1
-      ;;
-  esac
-
-  serial_port="$(ensure_target_vm "$os_target" "$dos_flavor" "$dos_ver")"
-
-  ver_str="$("$RUBY_BIN" -I"${RESOLVED_BENTO_DIR}/lib" -r"${SCRIPT_DIR}/vagrant/dos_openwatcom_ci" -e '
-    flavor = ARGV[0].to_sym
-    ver    = ARGV[1]
-    port   = ARGV[2].to_i
-    bento  = ARGV[3]
-    DosOpenWatcomCI.load_bento_plugins!(bento)
-    if flavor == :msdos
-      cfg = Bento::VagrantMsdos::Config.new
-      cfg.host = "127.0.0.1"
-      cfg.port = port
-      cfg.dos_version = ver
-      cfg.finalize!
-      vm = Struct.new(:communicator, :guest).new(:msdos, :msdos)
-      conf = Struct.new(:vm, :msdos).new(vm, cfg)
-      comm = Bento::VagrantMsdos::Communicator.new(Struct.new(:config, :data_dir).new(conf, nil))
-    else
-      cfg = Bento::VagrantFreedos::Config.new
-      cfg.host = "127.0.0.1"
-      cfg.port = port
-      cfg.finalize!
-      vm = Struct.new(:communicator, :guest).new(:freedos, :freedos)
-      conf = Struct.new(:vm, :freedos).new(vm, cfg)
-      comm = Bento::VagrantFreedos::Communicator.new(Struct.new(:config, :data_dir).new(conf, nil))
-    end
-    begin
-      out = +""
-      comm.execute("VER", error_check: false) { |_, d| out << d }
-      line = out.lines.map(&:strip).reject(&:empty?).first || "#{flavor.to_s.upcase} #{ver}"
-      puts line
-    ensure
-      comm.send(:close_socket) if comm.respond_to?(:close_socket, true)
-    end
-  ' "$dos_flavor" "$dos_ver" "$serial_port" "$RESOLVED_BENTO_DIR" 2>/dev/null || echo "$os_target $dos_ver")"
-
-  OLD_IFS="$IFS"
-  IFS=","
-  for proj_item in $PROJECT_LIST; do
-    [ -z "$proj_item" ] && continue
-    proj_dir="$(resolve_project_dir "$proj_item")"
-    proj_name="$(basename "$proj_dir")"
-
-    for arch_item in $ARCH_LIST; do
-      [ -z "$arch_item" ] && continue
-      arch_upper="$(printf "%s" "$arch_item" | tr '[:lower:]' '[:upper:]')"
-
-      echo "================================================================================"
-      echo "==> [DOS Matrix] OS=${os_target} (${ver_str}) | Project=${proj_name} | Arch=${arch_upper} | Mode=${RUN_MODE}"
-      echo "================================================================================"
-
-      start_ts="$("$RUBY_BIN" -e 'puts format("%.2f", Time.now.to_f)')"
-      status_str="PASSED"
-
-      if [ "$RUN_MODE" = "vagrant" ]; then
-        if (cd "$vagrant_dir" && CMAKE_PROJECT_DIR="$proj_dir" DOS_TARGET_ARCH="$arch_upper" MSDOS_VERSION="$dos_ver" vagrant provision "$vm_name" --provision-with cmake_ctest_example); then
-          status_str="PASSED"
-        else
-          status_str="FAILED"
-          OVERALL_RC=1
-        fi
-      else
-        if "$RUBY_BIN" -I"${RESOLVED_BENTO_DIR}/lib" -r"${SCRIPT_DIR}/vagrant/dos_openwatcom_ci" -e '
-          proj_dir  = ARGV[0]
-          arch      = ARGV[1]
-          vdir      = ARGV[2]
-          port      = ARGV[3].to_i
-          flavor    = ARGV[4].to_sym
-          ver       = ARGV[5]
-          bento_dir = ARGV[6]
-          DosOpenWatcomCI.run_cmake_ctest_example!(
-            nil,
-            vdir,
-            "127.0.0.1",
-            port,
-            dos_flavor: flavor,
-            dos_version: ver,
-            project_dir_override: proj_dir,
-            target_arch_override: arch,
-            bento_dir: bento_dir
-          )
-        ' "$proj_dir" "$arch_upper" "$vagrant_dir" "$serial_port" "$dos_flavor" "$dos_ver" "$RESOLVED_BENTO_DIR"; then
-          status_str="PASSED"
-        else
-          status_str="FAILED"
-          OVERALL_RC=1
-        fi
-      fi
-
-      end_ts="$("$RUBY_BIN" -e 'puts format("%.2f", Time.now.to_f)')"
-      elapsed="$("$RUBY_BIN" -e 'puts format("%.2fs", ARGV[1].to_f - ARGV[0].to_f)' "$start_ts" "$end_ts")"
-
-      "$RUBY_BIN" -e 'puts format("%-12s | %-34s | %-15s | %-5s | %-7s | %-8s", *ARGV)' "$os_target" "$ver_str" "$proj_name" "$arch_upper" "$status_str" "$elapsed" >> "$SUMMARY_FILE"
-    done
-  done
+RESOLVED_PROJECTS=""
+OLD_IFS="$IFS"
+IFS=","
+for proj_item in $PROJECT_LIST; do
+  [ -z "$proj_item" ] && continue
   IFS="$OLD_IFS"
-
-  if [ "$RUN_MODE" = "standalone" ]; then
-    stop_standalone_vm "${SESSION_DIR}/${os_target}.json"
+  resolved_p="$(resolve_project_dir "$proj_item")"
+  if [ -z "$RESOLVED_PROJECTS" ]; then
+    RESOLVED_PROJECTS="$resolved_p"
+  else
+    RESOLVED_PROJECTS="${RESOLVED_PROJECTS},${resolved_p}"
   fi
+  IFS=","
 done
+IFS="$OLD_IFS"
 
-echo ""
-echo "============================================================================================================"
-"$RUBY_BIN" -e 'puts format("%-12s | %-34s | %-15s | %-5s | %-7s | %-8s", "OS Target", "DOS VER Output", "Project", "Arch", "CTest", "Time")'
-echo "------------------------------------------------------------------------------------------------------------"
-cat "$SUMMARY_FILE"
-echo "============================================================================================================"
+if "$RUBY_BIN" -I"${RESOLVED_BENTO_DIR}/lib" -r"${SCRIPT_DIR}/vagrant/dos_openwatcom_ci" -e '
+  STDOUT.sync   = true
+  STDERR.sync   = true
+  os_list       = ARGV[0]
+  proj_csv      = ARGV[1].split(",").reject(&:empty?)
+  arch_list     = ARGV[2]
+  run_mode      = ARGV[3]
+  bento_dir     = ARGV[4]
+  script_dir    = ARGV[5]
+  parallel_flag = ARGV[6] != "0"
+  summary_path  = ARGV[7]
+
+  ok = DosOpenWatcomCI.run_dos_matrix!(
+    os_targets: os_list,
+    project_dirs: proj_csv,
+    arch_list: arch_list,
+    run_mode: run_mode,
+    bento_dir: bento_dir,
+    script_dir: script_dir,
+    parallel_vms: parallel_flag,
+    summary_file: summary_path
+  )
+  exit(ok ? 0 : 1)
+' "$OS_LIST" "$RESOLVED_PROJECTS" "$ARCH_LIST" "$RUN_MODE" "$RESOLVED_BENTO_DIR" "$SCRIPT_DIR" "$PARALLEL_VMS" "$SUMMARY_FILE"; then
+  OVERALL_RC=0
+else
+  OVERALL_RC=1
+fi
 
 cleanup
 exit "$OVERALL_RC"
