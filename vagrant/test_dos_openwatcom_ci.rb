@@ -464,7 +464,7 @@ class TestDosOpenWatcomCI < Minitest::Test
     end
   end
 
-  # Verifies `repo_scope_slug`, `resolve_vagrant_vm_name`, `resolve_vagrant_dotfile_path`, and `resolve_serial_port`.
+  # Verifies `repo_scope_slug`, `short_repo_prefix`, `resolve_vagrant_vm_name`, `resolve_vagrant_dotfile_path`, and per-project serial/SSH ports.
   def test_per_repo_slugs_and_vagrant_scoping
     Dir.mktmpdir("dos-repos-") do |dir|
       repo_a = File.join(dir, "c-str-span")
@@ -473,42 +473,104 @@ class TestDosOpenWatcomCI < Minitest::Test
       FileUtils.mkdir_p([repo_a, repo_b])
       File.symlink(repo_a, link_a)
 
-      slug_a = DosOpenWatcomCI.repo_scope_slug(repo_a)
-      slug_b = DosOpenWatcomCI.repo_scope_slug(repo_b)
-      assert_match(/\Ac_str_span_[0-9a-f]{8}\z/, slug_a)
-      refute_equal slug_a, slug_b
-      assert_equal slug_a, DosOpenWatcomCI.repo_scope_slug(link_a)
-      assert_match(/\Arepo_[0-9a-f]{8}\z/, DosOpenWatcomCI.repo_scope_slug("/"))
+      with_temp_env("C_CI_PROJECT_SLUG" => nil) do
+        slug_a = DosOpenWatcomCI.repo_scope_slug(repo_a)
+        slug_b = DosOpenWatcomCI.repo_scope_slug(repo_b)
+        assert_match(/\Ac_str_span_[0-9a-f]{8}\z/, slug_a)
+        refute_equal slug_a, slug_b
+        assert_equal slug_a, DosOpenWatcomCI.repo_scope_slug(link_a)
+        assert_match(/\Arepo_[0-9a-f]{8}\z/, DosOpenWatcomCI.repo_scope_slug("/"))
+        assert_operator DosOpenWatcomCI.short_repo_prefix(repo_b).length, :<=, 16
+        with_temp_env("C_CI_PROJECT_SLUG" => "tiny_12345678") do
+          assert_equal "tiny_12345678", DosOpenWatcomCI.short_repo_prefix(nil)
+        end
 
-      with_temp_env("CMAKE_PROJECT_DIR" => repo_b) do
-        assert_equal slug_b, DosOpenWatcomCI.repo_scope_slug(nil)
-      end
-      with_temp_env("CMAKE_PROJECT_DIR" => nil) do
-        refute_empty DosOpenWatcomCI.repo_scope_slug(nil)
-      end
+        with_temp_env("C_CI_PROJECT_SLUG" => "Custom-Override!Slug") do
+          assert_equal "custom_override_slug", DosOpenWatcomCI.repo_scope_slug(nil)
+        end
 
-      with_temp_env("DOS_VAGRANT_REPO_SLUG" => nil, "DOS_VAGRANT_PER_REPO" => nil, "VAGRANT_DOTFILE_PATH" => nil) do
-        assert_equal "msdos_40", DosOpenWatcomCI.resolve_vagrant_vm_name("msdos_40", project_dir: repo_a)
-        assert_equal File.join(repo_a, ".vagrant"), DosOpenWatcomCI.resolve_vagrant_dotfile_path(repo_a, project_dir: repo_a)
-      end
+        with_temp_env("CMAKE_PROJECT_DIR" => repo_b) do
+          assert_equal slug_b, DosOpenWatcomCI.repo_scope_slug(nil)
+          assert_equal slug_b[-8, 8], DosOpenWatcomCI.cwd_hash_for_project(nil)
+        end
+        with_temp_env("CMAKE_PROJECT_DIR" => nil) do
+          refute_empty DosOpenWatcomCI.repo_scope_slug(nil)
+          assert_equal 8, DosOpenWatcomCI.cwd_hash_for_project(nil).length
+        end
 
-      with_temp_env("DOS_VAGRANT_REPO_SLUG" => "my-repo", "DOS_VAGRANT_PER_REPO" => nil) do
-        assert_equal "msdos_40_my_repo", DosOpenWatcomCI.resolve_vagrant_vm_name("msdos_40", project_dir: repo_a)
-      end
+        # Default behavior: per-repo isolation is ON (`<slug>_<vm_name>` prefix ordering)
+        with_temp_env("DOS_VAGRANT_REPO_SLUG" => nil, "DOS_VAGRANT_PER_REPO" => nil, "VAGRANT_DOTFILE_PATH" => nil) do
+          assert DosOpenWatcomCI.per_repo_vagrant_isolation?
+          assert_equal "#{slug_a}_msdos_40", DosOpenWatcomCI.resolve_vagrant_vm_name("msdos_40", project_dir: repo_a)
+          dot_a = DosOpenWatcomCI.resolve_vagrant_dotfile_path(File.join(dir, "msdos"), project_dir: repo_a)
+          dot_b = DosOpenWatcomCI.resolve_vagrant_dotfile_path(File.join(dir, "msdos"), project_dir: repo_b)
+          refute_equal dot_a, dot_b
+        end
 
-      with_temp_env("DOS_VAGRANT_REPO_SLUG" => nil, "DOS_VAGRANT_PER_REPO" => "1", "VAGRANT_DOTFILE_PATH" => nil) do
-        assert_equal "msdos_40_#{slug_a}", DosOpenWatcomCI.resolve_vagrant_vm_name("msdos_40", project_dir: repo_a)
-        dot_a = DosOpenWatcomCI.resolve_vagrant_dotfile_path(File.join(dir, "msdos"), project_dir: repo_a)
-        dot_b = DosOpenWatcomCI.resolve_vagrant_dotfile_path(File.join(dir, "msdos"), project_dir: repo_b)
-        refute_equal dot_a, dot_b
-      end
+        # Explicit opt-out: DOS_VAGRANT_PER_REPO=0 restores legacy shared VM names, .vagrant path, and legacy ports
+        with_temp_env("DOS_VAGRANT_REPO_SLUG" => nil, "DOS_VAGRANT_PER_REPO" => "0", "VAGRANT_DOTFILE_PATH" => nil) do
+          refute DosOpenWatcomCI.per_repo_vagrant_isolation?
+          assert_equal "msdos_40", DosOpenWatcomCI.resolve_vagrant_vm_name("msdos_40", project_dir: repo_a)
+          assert_equal File.join(repo_a, ".vagrant"), DosOpenWatcomCI.resolve_vagrant_dotfile_path(repo_a, project_dir: repo_a)
+          assert_equal 2324, DosOpenWatcomCI.preferred_project_serial_port("4.0", project_dir: repo_a, default_port: 2324)
+          assert_equal 52_324, DosOpenWatcomCI.preferred_project_ssh_port("4.0", project_dir: repo_a, default_port: 52_324)
+        end
 
-      custom_dot = File.join(dir, "custom_vag")
-      with_temp_env("VAGRANT_DOTFILE_PATH" => custom_dot) do
-        assert_equal custom_dot, DosOpenWatcomCI.resolve_vagrant_dotfile_path(repo_a)
-        chosen = DosOpenWatcomCI.resolve_serial_port(repo_a, "127.0.0.1", default_port: 23_240, env_var: "TEST_DOS_PORT_UNSET", state_filename: "p_state")
-        assert_operator chosen, :>, 0
-        assert_equal chosen, DosOpenWatcomCI.resolve_serial_port(repo_a, "127.0.0.1", default_port: 23_240, env_var: "TEST_DOS_PORT_UNSET", state_filename: "p_state")
+        with_temp_env("DOS_VAGRANT_REPO_SLUG" => "my-repo", "DOS_VAGRANT_PER_REPO" => nil) do
+          assert_equal "my_repo_msdos_40", DosOpenWatcomCI.resolve_vagrant_vm_name("msdos_40", project_dir: repo_a)
+        end
+
+        # Deterministic OS sub-slot offsets and per-project port ranges (40000..47995 serial, 48000..55995 SSH)
+        assert_equal 0, DosOpenWatcomCI.dos_os_port_offset("freedos")
+        assert_equal 1, DosOpenWatcomCI.dos_os_port_offset("4.0")
+        assert_equal 2, DosOpenWatcomCI.dos_os_port_offset("1.25")
+        assert_equal 3, DosOpenWatcomCI.dos_os_port_offset("2.0")
+        assert_equal 0, DosOpenWatcomCI.dos_os_port_offset("unknown")
+
+        with_temp_env("DOS_VAGRANT_PER_REPO" => "1") do
+          ser_a = DosOpenWatcomCI.preferred_project_serial_port("4.0", project_dir: repo_a)
+          ssh_a = DosOpenWatcomCI.preferred_project_ssh_port("4.0", project_dir: repo_a)
+          ser_b = DosOpenWatcomCI.preferred_project_serial_port("4.0", project_dir: repo_b)
+          ssh_b = DosOpenWatcomCI.preferred_project_ssh_port("4.0", project_dir: repo_b)
+          assert_includes 40_000..47_999, ser_a
+          assert_includes 48_000..55_999, ssh_a
+          refute_equal ser_a, ssh_a
+          refute_equal ser_a, ser_b
+          refute_equal ssh_a, ssh_b
+        end
+
+        custom_dot = File.join(dir, "custom_vag")
+        lock_tmp   = File.join(dir, "port_locks")
+        with_temp_env("VAGRANT_DOTFILE_PATH" => custom_dot, "DOS_SOCKET_ROOT" => lock_tmp) do
+          assert_equal custom_dot, DosOpenWatcomCI.resolve_vagrant_dotfile_path(repo_a)
+          chosen_ser = DosOpenWatcomCI.resolve_serial_port(
+            repo_a,
+            "127.0.0.1",
+            default_port: 2324,
+            env_var: "TEST_DOS_PORT_UNSET",
+            state_filename: "p_ser_state",
+            os_key: "4.0",
+            project_dir: repo_a
+          )
+          chosen_ssh = DosOpenWatcomCI.resolve_qemu_ssh_port(
+            repo_a,
+            "127.0.0.1",
+            default_port: 52_324,
+            env_var: "TEST_DOS_SSH_UNSET",
+            state_filename: "p_ssh_state",
+            os_key: "4.0",
+            project_dir: repo_a
+          )
+          assert_operator chosen_ser, :>=, 40_000
+          assert_operator chosen_ssh, :>=, 48_000
+          refute_equal chosen_ser, chosen_ssh
+          assert_equal chosen_ser, DosOpenWatcomCI.resolve_serial_port(repo_a, "127.0.0.1", env_var: "TEST_DOS_PORT_UNSET", state_filename: "p_ser_state", project_dir: repo_a)
+          assert_equal chosen_ssh, DosOpenWatcomCI.resolve_qemu_ssh_port(repo_a, "127.0.0.1", env_var: "TEST_DOS_SSH_UNSET", state_filename: "p_ssh_state", project_dir: repo_a)
+          DosOpenWatcomCI.release_reserved_tcp_port(chosen_ser, lock_dir: lock_tmp)
+          DosOpenWatcomCI.release_reserved_tcp_port(chosen_ssh, lock_dir: lock_tmp)
+        end
+
+        assert_equal File.join(dir, "builds", ".cci_bento_stage1.lock"), DosOpenWatcomCI.stage1_lock_path(dir)
       end
     end
   end

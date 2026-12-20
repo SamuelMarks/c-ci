@@ -1,103 +1,449 @@
-"""Pre-commit matrix build script.
+"""Pre-commit matrix build and multi-project host isolation script.
 
-This module provides a cross-platform matrix build tool that
-orchestrates pre-commit checks such as cppcheck, cmake builds,
-tests using ctest, valgrind for memory leak detection, and
-generates shields/badges for README.md.
+This module provides a self-contained (stdlib-only), cross-platform matrix build
+tool that orchestrates pre-commit checks such as cppcheck, CMake builds, CTest
+suites, Valgrind memory leak checks, opt-in MS-DOS OpenWatcom/QEMU runs, and
+README shield updates.
+
+To allow dozens of C repositories (and multiple git worktrees) to execute these
+hooks concurrently on the same host without colliding on ports, Wine servers,
+temporary files, or build directories, it deterministically derives per-project
+identifiers and port blocks from ``os.path.realpath(project_dir)``:
+
+- ``C_CI_PROJECT_NAME``: Sanitized lowercase repository directory basename.
+- ``C_CI_CWD_HASH``: First 8 hex characters of ``SHA-256(realpath(project_dir))``.
+- ``C_CI_PROJECT_SLUG``: ``<project_name[:24]>_<cwd_hash>``.
+- ``C_CI_PORT_BASE`` / ``C_CI_TEST_PORT``: Dedicated 20-port block in ``20000..39980``.
+- ``C_CI_TMPDIR`` / ``TMPDIR`` / ``TEMP`` / ``TMP``: Per-project temporary directory.
+- ``WINEPREFIX``: Per-project Wine prefix isolating ``wineserver`` daemons.
 """
 
-import sys
-import subprocess
+from __future__ import annotations
+
+import contextlib
+import hashlib
 import os
-import shutil
 import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator, MutableMapping
 
-# Strip git environment variables that are set by pre-commit hooks
-for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]:
-    if key in os.environ:
-        del os.environ[key]
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover
+    _fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None  # type: ignore[assignment]
 
 
-def run_cmd(cmd, cwd=None, env=None, check=True):
-    """Run a shell command using subprocess.run.
+class DummyResult:
+    """Fallback result object returned when an optional command binary is missing."""
+
+    returncode: int = 127
+    """int: Exit status 127 indicating command not found."""
+
+
+def strip_git_hook_env(environ: MutableMapping[str, str] | None = None) -> None:
+    """Remove Git hook environment variables injected by ``git commit`` / ``pre-commit``.
 
     Args:
-        cmd (list): The command and its arguments.
-        cwd (str, optional): The directory to run the command in. Defaults to None.
-        env (dict, optional): The environment variables. Defaults to None.
-        check (bool, optional): Whether to exit on command failure. Defaults to True.
+        environ (Optional[MutableMapping[str, str]]): Mapping to sanitize in place.
+            Defaults to ``os.environ`` when ``None``.
+    """
+    target = environ if environ is not None else os.environ
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        if key in target:
+            del target[key]
+
+
+strip_git_hook_env()
+
+
+def sanitize_identifier(raw_value: str, fallback: str = "repo") -> str:
+    """Normalize an arbitrary string into a lowercase alphanumeric/underscore slug.
+
+    Args:
+        raw_value (str): Input string (such as a directory basename or user slug).
+        fallback (str): Fallback identifier returned when ``raw_value`` has no
+            alphanumeric characters. Defaults to ``"repo"``.
 
     Returns:
-        subprocess.CompletedProcess or DummyResult: The result of the command execution.
+        str: Lowercase identifier containing only ``[a-z0-9_]``.
+    """
+    replaced = re.sub(r"[^A-Za-z0-9_]", "_", raw_value)
+    collapsed = re.sub(r"_+", "_", replaced).strip("_").lower()
+    return collapsed if collapsed else fallback
+
+
+def compute_project_slug(
+    project_dir: str = ".",
+    environ: MutableMapping[str, str] | None = None,
+) -> tuple[str, str, str]:
+    """Compute ``(project_name, cwd_hash, project_slug)`` for ``project_dir``.
+
+    Matches ``DosOpenWatcomCI::Isolation#repo_scope_slug`` byte-for-byte so Python,
+    Ruby, and POSIX shell scripts resolve identical per-repository slugs.
+
+    Args:
+        project_dir (str): Path to the consuming repository working directory.
+        environ (Optional[MutableMapping[str, str]]): Optional environment mapping
+            checked for an explicit ``C_CI_PROJECT_SLUG`` override.
+
+    Returns:
+        Tuple[str, str, str]: ``(project_name, 8_char_sha256, project_slug)``.
+    """
+    env = environ if environ is not None else os.environ
+    expanded = os.path.abspath(project_dir)
+    canonical = os.path.realpath(expanded) if os.path.exists(expanded) else expanded
+    proj_name = sanitize_identifier(os.path.basename(canonical), fallback="repo")
+    cwd_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
+
+    raw_override = env.get("C_CI_PROJECT_SLUG", "").strip()
+    if raw_override:
+        clean_override = sanitize_identifier(raw_override, fallback="")
+        if clean_override:
+            return proj_name, cwd_hash, clean_override
+
+    return proj_name, cwd_hash, f"{proj_name[:24]}_{cwd_hash}"
+
+
+def compute_project_port_base(
+    cwd_hash: str,
+    span: int = 20,
+    base_port: int = 20000,
+    slots: int = 1000,
+    environ: MutableMapping[str, str] | None = None,
+) -> int:
+    """Derive a deterministic per-project base TCP port from ``cwd_hash``.
+
+    Maps ``cwd_hash`` into ``slots`` non-overlapping port blocks of width ``span``
+    starting at ``base_port`` (``20000..39980`` by default), honoring an explicit
+    positive integer in ``C_CI_PORT_BASE`` when present.
+
+    Args:
+        cwd_hash (str): Hexadecimal SHA-256 prefix (at least 8 hex characters).
+        span (int): Number of contiguous ports reserved per project slot.
+        base_port (int): Lowest port number of slot 0.
+        slots (int): Total number of distinct port slots.
+        environ (Optional[MutableMapping[str, str]]): Optional environment mapping
+            checked for ``C_CI_PORT_BASE``.
+
+    Returns:
+        int: Base TCP port assigned to this project working directory.
+    """
+    env = environ if environ is not None else os.environ
+    override = env.get("C_CI_PORT_BASE", "").strip()
+    if override.isdigit() and int(override) > 0:
+        return int(override)
+    slot = int(cwd_hash[:8], 16) % slots
+    return base_port + (slot * span)
+
+
+def resolve_project_wineprefix(
+    project_slug: str,
+    environ: MutableMapping[str, str] | None = None,
+) -> str:
+    """Resolve an isolated ``WINEPREFIX`` path scoped to ``project_slug``.
+
+    Because Wine runs one ``wineserver`` daemon per ``WINEPREFIX``, scoping the
+    prefix per project ensures concurrent builds/tests and ``wineserver -k``
+    teardowns never kill another project's compiler or CTest processes.
+
+    Args:
+        project_slug (str): Canonical ``<project_name>_<cwd_hash>`` slug.
+        environ (Optional[MutableMapping[str, str]]): Optional environment mapping
+            inspected for ``WINEPREFIX``, ``C_CI_SHARED_WINEPREFIX``,
+            ``C_CI_WINEPREFIX_ROOT``, and ``XDG_CACHE_HOME``.
+
+    Returns:
+        str: Absolute filesystem path for the project's ``WINEPREFIX``.
+    """
+    env = environ if environ is not None else os.environ
+    legacy_shared = os.path.abspath(os.path.expanduser("~/.wine_cdd_c"))
+    explicit_wp = env.get("WINEPREFIX", "").strip()
+    shared_flag = env.get("C_CI_SHARED_WINEPREFIX", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+    if shared_flag:
+        return (
+            os.path.abspath(os.path.expanduser(explicit_wp))
+            if explicit_wp
+            else legacy_shared
+        )
+
+    if explicit_wp:
+        expanded_wp = os.path.abspath(os.path.expanduser(explicit_wp))
+        if expanded_wp != legacy_shared:
+            return expanded_wp
+
+    custom_root = env.get("C_CI_WINEPREFIX_ROOT", "").strip()
+    if custom_root:
+        wine_root = os.path.abspath(os.path.expanduser(custom_root))
+    else:
+        xdg_cache = env.get("XDG_CACHE_HOME", "").strip()
+        cache_base = (
+            os.path.abspath(os.path.expanduser(xdg_cache))
+            if xdg_cache
+            else os.path.abspath(os.path.expanduser("~/.cache"))
+        )
+        wine_root = os.path.join(cache_base, "c-ci", "wine")
+
+    return os.path.join(wine_root, project_slug)
+
+
+def resolve_project_tmpdir(
+    project_slug: str,
+    environ: MutableMapping[str, str] | None = None,
+) -> str:
+    """Resolve and create a per-project temporary directory scoped to ``project_slug``.
+
+    Avoids recursive ``c-ci-tmp/<slug>/c-ci-tmp/<slug>`` nesting when ``TMPDIR``
+    was already scoped by an outer ``c-ci`` wrapper process.
+
+    Args:
+        project_slug (str): Canonical ``<project_name>_<cwd_hash>`` slug.
+        environ (Optional[MutableMapping[str, str]]): Optional environment mapping
+            inspected for ``C_CI_TMP_ROOT`` and ``TMPDIR``.
+
+    Returns:
+        str: Existing absolute path to the project-scoped temporary directory.
+    """
+    env = environ if environ is not None else os.environ
+    explicit_root = env.get("C_CI_TMP_ROOT", "").strip()
+    if explicit_root:
+        base_tmp = os.path.abspath(os.path.expanduser(explicit_root))
+    elif os.name != "nt" and os.path.isdir("/tmp") and os.access("/tmp", os.W_OK):
+        base_tmp = "/tmp"
+    else:
+        raw_tmp = tempfile.gettempdir()
+        marker = f"{os.sep}c-ci-tmp{os.sep}"
+        if marker in raw_tmp:
+            base_tmp = raw_tmp.split(marker, 1)[0]
+        else:
+            base_tmp = raw_tmp
+
+    scoped = os.path.join(base_tmp, "c-ci-tmp", project_slug)
+    os.makedirs(scoped, exist_ok=True)
+    return scoped
+
+
+def prepare_isolated_env(
+    project_dir: str = ".",
+    base_env: MutableMapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct an environment dictionary populated with per-project isolation settings.
+
+    Exports ``C_CI_PROJECT_NAME``, ``C_CI_CWD_HASH``, ``C_CI_PROJECT_SLUG``,
+    ``C_CI_PORT_BASE``, ``C_CI_TEST_PORT``, ``PORT_BASE``, scoped ``TMPDIR``/``TEMP``/``TMP``
+    (unless ``C_CI_ISOLATE_TMP=0``), and an isolated ``WINEPREFIX`` on POSIX hosts.
+
+    Args:
+        project_dir (str): Path to the consuming repository working directory.
+        base_env (Optional[MutableMapping[str, str]]): Base environment dictionary.
+            Defaults to ``os.environ`` when ``None``.
+
+    Returns:
+        Dict[str, str]: Isolated environment variable dictionary ready for subprocesses.
+    """
+    env: dict[str, str] = dict(base_env if base_env is not None else os.environ)
+    proj_name, cwd_hash, slug = compute_project_slug(project_dir, environ=env)
+    port_base = compute_project_port_base(cwd_hash, environ=env)
+
+    env["C_CI_PROJECT_NAME"] = proj_name
+    env["C_CI_CWD_HASH"] = cwd_hash
+    env["C_CI_PROJECT_SLUG"] = slug
+    env["C_CI_PORT_BASE"] = str(port_base)
+    env["C_CI_TEST_PORT"] = str(port_base)
+    env.setdefault("PORT_BASE", str(port_base))
+
+    isolate_tmp = env.get("C_CI_ISOLATE_TMP", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if isolate_tmp:
+        scoped_tmp = resolve_project_tmpdir(slug, environ=env)
+        env["C_CI_TMPDIR"] = scoped_tmp
+        env["TMPDIR"] = scoped_tmp
+        env["TEMP"] = scoped_tmp
+        env["TMP"] = scoped_tmp
+
+    if os.name != "nt":
+        env["WINEPREFIX"] = resolve_project_wineprefix(slug, environ=env)
+
+    return env
+
+
+def _try_lock_nonblocking(fd: int) -> bool:
+    """Attempt a non-blocking exclusive advisory lock on file descriptor ``fd``.
+
+    Args:
+        fd (int): Open OS file descriptor supporting advisory locking.
+
+    Returns:
+        bool: ``True`` if the lock was acquired immediately, ``False`` on contention.
+    """
+    if _fcntl is not None:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    if _msvcrt is not None:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def _lock_blocking(fd: int) -> None:
+    """Acquire a blocking exclusive advisory lock on file descriptor ``fd``.
+
+    Args:
+        fd (int): Open OS file descriptor supporting advisory locking.
+    """
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+    elif _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+
+
+def _unlock_fd(fd: int) -> None:
+    """Release an advisory lock held on file descriptor ``fd``.
+
+    Args:
+        fd (int): Open OS file descriptor supporting advisory locking.
+    """
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+    elif _msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+
+@contextlib.contextmanager
+def project_lock(lock_path: str, label: str = "toolchain") -> Iterator[str]:
+    """Context manager holding an exclusive advisory file lock on ``lock_path``.
+
+    Serializes overlapping ``build``, ``test``, ``valgrind``, and ``shields``
+    hook invocations targeting the same build directory within a worktree while
+    allowing distinct repositories and distinct toolchains to run in parallel.
+
+    Args:
+        lock_path (str): Path to the advisory lockfile.
+        label (str): Human-readable label logged if waiting on contention.
+
+    Yields:
+        str: Absolute path to the acquired lockfile.
+    """
+    abs_lock = os.path.abspath(lock_path)
+    parent = os.path.dirname(abs_lock)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd = os.open(abs_lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"0\n")
+        if not _try_lock_nonblocking(fd):
+            print(f"==> [Lock] Waiting for concurrent lock on {label} ({abs_lock})...")
+            _lock_blocking(fd)
+        try:
+            yield abs_lock
+        finally:
+            _unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def run_cmd(
+    cmd: list[str],
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str] | DummyResult:
+    """Run an external command using ``subprocess.run``.
+
+    Args:
+        cmd (List[str]): Command and argument vector.
+        cwd (Optional[str]): Working directory for the child process. Defaults to ``None``.
+        env (Optional[Dict[str, str]]): Environment variable mapping. Defaults to ``None``.
+        check (bool): Exit with the child's non-zero status on failure. Defaults to ``True``.
+
+    Returns:
+        Union[subprocess.CompletedProcess[str], DummyResult]: Completed process result.
     """
     print(f"Running: {' '.join(cmd)}")
     try:
-        result = subprocess.run(cmd, cwd=cwd, env=env, text=True)
+        result = subprocess.run(cmd, cwd=cwd, env=env, text=True, check=False)
     except FileNotFoundError:
         print(f"Command not found: {cmd[0]}")
         if check:
             sys.exit(1)
-        else:
-
-            class DummyResult:
-                """Dummy result class for when a command is not found and check is False."""
-
-                returncode = 127
-                """int: The return code, always set to 127 for not found."""
-
-            return DummyResult()
+        return DummyResult()
     if check and result.returncode != 0:
         print(f"Command failed with exit code {result.returncode}: {' '.join(cmd)}")
         sys.exit(result.returncode)
     return result
 
 
-def is_tool(name):
-    """Check whether a tool is available in the system PATH.
+def is_tool(name: str) -> bool:
+    """Check whether executable ``name`` is available in the system ``PATH``.
 
     Args:
-        name (str): The name of the tool to check.
+        name (str): Executable binary name to locate.
 
     Returns:
-        bool: True if the tool is available, False otherwise.
+        bool: ``True`` if ``name`` is found in ``PATH``, ``False`` otherwise.
     """
     return shutil.which(name) is not None
 
 
-def has_gcc():
-    """Check if the gcc compiler is available.
+def has_gcc() -> bool:
+    """Check whether the ``gcc`` compiler is available.
 
     Returns:
-        bool: True if gcc is available, False otherwise.
+        bool: ``True`` if ``gcc`` is available, ``False`` otherwise.
     """
     return is_tool("gcc")
 
 
-def has_clang():
-    """Check if the clang compiler is available.
+def has_clang() -> bool:
+    """Check whether the ``clang`` compiler is available.
 
     Returns:
-        bool: True if clang is available, False otherwise.
+        bool: ``True`` if ``clang`` is available, ``False`` otherwise.
     """
     return is_tool("clang")
 
 
-def has_msvc():
-    """Check if the MSVC compiler (cl.exe) is available on Windows.
+def has_msvc() -> bool:
+    """Check whether native Windows MSVC (``cl.exe``) is available.
 
     Returns:
-        bool: True if MSVC is available and OS is Windows, False otherwise.
+        bool: ``True`` when running on Windows with ``cl.exe`` in ``PATH``.
     """
-    if os.name == "nt" and is_tool("cl.exe"):
-        return True
-    return False
+    return os.name == "nt" and is_tool("cl.exe")
 
 
-def has_msvc_2005_wine():
-    """Check if MSVC 2005 via Wine is available.
+def has_msvc_2005_wine() -> bool:
+    """Check whether MSVC 2005 under Wine is available on a non-Windows host.
 
     Returns:
-        bool: True if MSVC 2005 via Wine is available, False otherwise.
+        bool: ``True`` if Wine and ``MSVC_2005_PATH`` exist on a POSIX host.
     """
     if os.name == "nt":
         return False
@@ -108,22 +454,22 @@ def has_msvc_2005_wine():
     return is_tool("wine") and os.path.exists(msvc_2005_path)
 
 
-def has_msvc_2026_wine():
-    """Check if MSVC 2026 via Wine is available.
+def has_msvc_2026_wine() -> bool:
+    """Check whether MSVC 2026 under Wine is available on a non-Windows host.
 
     Returns:
-        bool: True if MSVC 2026 via Wine is available, False otherwise.
+        bool: ``True`` if Wine and an MSVC 2026 toolchain directory exist on POSIX.
     """
     if os.name == "nt":
         return False
-    msvc_2026_path = os.environ.get("MSVC_2026_PATH")
+    msvc_2026_path = os.environ.get("MSVC_2026_PATH", "").strip()
     if not msvc_2026_path:
-        for candidate in [
+        for candidate in (
             os.path.expanduser("~/my_msvc/VC/Tools/MSVC/14.51.36231"),
             os.path.expanduser("~/my_msvc/opt/msvc/vc/tools/msvc/14.51.36231"),
             os.path.expanduser("~/my_msvc/vc/tools/msvc/14.51.36231"),
             "/opt/msvc/VC/Tools/MSVC/14.51.36231",
-        ]:
+        ):
             if os.path.exists(candidate):
                 msvc_2026_path = candidate
                 break
@@ -132,44 +478,44 @@ def has_msvc_2026_wine():
     return is_tool("wine") and os.path.exists(msvc_2026_path)
 
 
-def has_mingw():
-    """Check if MinGW gcc is available on Windows.
+def has_mingw() -> bool:
+    """Check whether native MinGW ``gcc`` is active on Windows.
 
     Returns:
-        bool: True if MinGW gcc is available, False otherwise.
+        bool: ``True`` if ``gcc -v`` reports ``mingw`` on Windows.
     """
     if os.name == "nt" and is_tool("gcc"):
-        res = subprocess.run(["gcc", "-v"], capture_output=True, text=True)
+        res = subprocess.run(["gcc", "-v"], capture_output=True, text=True, check=False)
         return "mingw" in res.stderr.lower()
     return False
 
 
-def has_cygwin():
-    """Check if Cygwin gcc is available on Windows.
+def has_cygwin() -> bool:
+    """Check whether Cygwin ``gcc`` is active on Windows.
 
     Returns:
-        bool: True if Cygwin gcc is available, False otherwise.
+        bool: ``True`` if ``gcc -v`` reports ``cygwin`` on Windows.
     """
     if os.name == "nt" and is_tool("gcc"):
-        res = subprocess.run(["gcc", "-v"], capture_output=True, text=True)
+        res = subprocess.run(["gcc", "-v"], capture_output=True, text=True, check=False)
         return "cygwin" in res.stderr.lower()
     return False
 
 
-def ensure_build_dir(build_dir):
-    """Ensure `build_dir` exists (resolving symlinks) and clear relocated CMake caches.
+def ensure_build_dir(build_dir: str) -> str:
+    """Ensure ``build_dir`` exists (preserving symlinks) and scrub relocated CMake caches.
 
-    When `build_dir` is a symbolic link (including a dangling link to an external
+    When ``build_dir`` is a symbolic link (including a dangling link to an external
     build volume), creates the resolved target directory while preserving the link.
-    If an existing `CMakeCache.txt` records a `CMAKE_HOME_DIRECTORY` or
-    `CMAKE_CACHEFILE_DIR` that does not match the current source/build paths,
-    removes `CMakeCache.txt` and `CMakeFiles` so CMake can reconfigure cleanly.
+    If an existing ``CMakeCache.txt`` records a ``CMAKE_HOME_DIRECTORY`` or
+    ``CMAKE_CACHEFILE_DIR`` that does not match the current source/build paths,
+    removes ``CMakeCache.txt`` and ``CMakeFiles`` so CMake reconfigures cleanly.
 
     Args:
-        build_dir (str): Logical build directory path (e.g., `build_clang`).
+        build_dir (str): Logical build directory path (e.g., ``"build_clang"``).
 
     Returns:
-        str: The `build_dir` path ready for `cmake -S . -B <build_dir>`.
+        str: ``build_dir`` ready for ``cmake -S . -B <build_dir>``.
     """
     target_dir = os.path.realpath(build_dir) if os.path.islink(build_dir) else build_dir
     os.makedirs(target_dir, exist_ok=True)
@@ -211,18 +557,21 @@ def ensure_build_dir(build_dir):
     return build_dir
 
 
-def resolve_c_ci_script(script_name):
-    """Locate a `c-ci` helper script across local, sibling, and standard checkout paths.
+def resolve_c_ci_script(script_name: str) -> str | None:
+    """Locate a ``c-ci`` helper script across local, ``C_CI_DIR``, sibling, and ``~/repos/c-ci`` paths.
 
     Args:
-        script_name (str): Filename of the `c-ci` script (e.g., `run_dos_watcom_matrix.sh`).
+        script_name (str): Filename of the ``c-ci`` helper script.
 
     Returns:
-        str or None: Resolved path to `script_name` if found, otherwise None.
+        Optional[str]: Resolved path to ``script_name`` if found, otherwise ``None``.
     """
-    candidates = [script_name]
+    candidates: list[str] = [script_name]
+    c_ci_env = os.environ.get("C_CI_DIR", "").strip()
+    if c_ci_env:
+        candidates.append(os.path.join(os.path.expanduser(c_ci_env), script_name))
     mod_file = globals().get("__file__")
-    if mod_file:
+    if isinstance(mod_file, str) and mod_file:
         candidates.append(
             os.path.join(os.path.dirname(os.path.abspath(mod_file)), script_name)
         )
@@ -238,17 +587,18 @@ def resolve_c_ci_script(script_name):
     return None
 
 
-def is_msdos_opted_in(repo_dir="."):
-    """Determine whether the repository in `repo_dir` explicitly opts into MS-DOS testing.
+def is_msdos_opted_in(repo_dir: str = ".") -> bool:
+    """Determine whether the repository in ``repo_dir`` explicitly opts into MS-DOS testing.
 
-    Checks `MSDOS_TESTING` in the environment first, then inspects `.github/workflows/*.yml`
-    and `.github/workflows/*.yaml` for `msdos_testing: true` (using stdlib regex only).
+    Checks ``MSDOS_TESTING`` in the environment first, then inspects
+    ``.github/workflows/*.yml`` and ``.github/workflows/*.yaml`` for
+    ``msdos_testing: true`` (using stdlib regex only).
 
     Args:
-        repo_dir (str, optional): Root directory of the consuming project. Defaults to ".".
+        repo_dir (str): Root directory of the consuming project. Defaults to ``"."``.
 
     Returns:
-        bool: True if MS-DOS testing is explicitly opted in, False otherwise.
+        bool: ``True`` if MS-DOS testing is explicitly opted in, ``False`` otherwise.
     """
     env_val = os.environ.get("MSDOS_TESTING", "").strip().lower()
     if env_val in ("1", "true", "yes", "on"):
@@ -277,11 +627,12 @@ def is_msdos_opted_in(repo_dir="."):
     return False
 
 
-def has_msdos_watcom():
+def has_msdos_watcom() -> bool:
     """Check whether host prerequisites for standalone OpenWatcom + QEMU MS-DOS testing exist.
 
     Returns:
-        bool: True if POSIX `sh`, `ruby`, `cmake`, QEMU x86, `c-ci` DOS scripts, and `bento` exist.
+        bool: ``True`` if POSIX ``sh``, ``ruby``, ``cmake``, QEMU x86, ``c-ci`` DOS
+        scripts, and ``bento`` exist on the host.
     """
     if not (is_tool("sh") and is_tool("ruby") and is_tool("cmake")):
         return False
@@ -302,59 +653,145 @@ def has_msdos_watcom():
     )
 
 
-def main():
-    """Execute pre-commit jobs based on provided arguments."""
-    if len(sys.argv) < 2:
-        print(
-            "Usage: python precommit_matrix.py [cppcheck|build|test|valgrind|shields] [toolchain]"
-        )
-        sys.exit(1)
+def get_badge_color(pct: float) -> str:
+    """Determine the shields.io badge color name for a coverage percentage.
 
-    job = sys.argv[1]
-    toolchain = sys.argv[2] if len(sys.argv) > 2 else None
+    Args:
+        pct (float): Coverage percentage in ``0.0..100.0``.
 
-    # Check for custom pre_commit.py in repo (like cdd-c)
-    if os.path.exists(os.path.join("scripts", "pre_commit.py")) and job != "shields":
-        # Forward to repo-specific script if it exists
-        if job in ["build", "test", "valgrind"]:
-            # cdd-c expects job without toolchain, maybe? Let's be smart.
-            # actually we shouldn't fully hijack if the matrix is required.
-            # if cdd-c wants matrix, we should just use matrix.
-            pass
+    Returns:
+        str: Shields.io color string.
+    """
+    if pct >= 90:
+        return "brightgreen"
+    if pct >= 80:
+        return "green"
+    if pct >= 70:
+        return "yellowgreen"
+    if pct >= 60:
+        return "yellow"
+    return "red"
 
-    if job == "cppcheck":
-        if False:
-            print("Running cppcheck...")
-            dirs = [d for d in ["src", "include"] if os.path.isdir(d)]
-            if dirs:
-                cmd = [
-                    "cppcheck",
-                    "--enable=warning,performance,portability",
-                    "--suppress=missingIncludeSystem",
-                    "--suppress=unknownMacro",
-                    "--suppress=unusedFunction",
-                ]
-                if os.path.isdir("include"):
-                    cmd.extend(["-I", "include"])
-                cmd.extend(dirs)
-                run_cmd(cmd, check=False)
-            else:
-                print("No src or include directory found. Skipping cppcheck.")
+
+def _compute_header_doc_coverage(include_dir: str = "include") -> float:
+    """Estimate C header declaration documentation coverage under ``include_dir``.
+
+    Args:
+        include_dir (str): Directory tree scanned for ``.h`` header files.
+
+    Returns:
+        float: Percentage (``0.0..100.0``) of top-level declarations preceded by comments.
+    """
+    if not os.path.exists(include_dir):
+        return 0.0
+
+    total_decls = 0
+    doc_decls = 0
+    for root, _, files in os.walk(include_dir):
+        for file_name in files:
+            if not file_name.endswith(".h"):
+                continue
+            with open(
+                os.path.join(root, file_name),
+                "r",
+                encoding="utf-8",
+                errors="ignore",
+            ) as fh:
+                lines = fh.readlines()
+            for i, line in enumerate(lines):
+                if not line or line[0].isspace():
+                    continue
+                s = line.strip()
+                if not s or s.startswith(("#", "/*", "*", "//")):
+                    continue
+                is_decl = (
+                    "_API" in s
+                    or "_EXPORT" in s
+                    or (s.startswith("extern ") and "(" in s)
+                    or (
+                        s.startswith(
+                            (
+                                "void ",
+                                "int ",
+                                "char ",
+                                "ui_error_t ",
+                                "bool ",
+                                "ui_bool_t ",
+                            )
+                        )
+                        and "(" in s
+                    )
+                    or bool(
+                        re.match(
+                            r"^(?:typedef\s+)?(?:struct|enum)\s+[a-zA-Z0-9_]+\s*\{", s
+                        )
+                    )
+                )
+
+                if is_decl:
+                    total_decls += 1
+                    j = i - 1
+                    while j >= 0 and lines[j].strip() == "":
+                        j -= 1
+                    if j >= 0 and ("*/" in lines[j] or "//" in lines[j]):
+                        doc_decls += 1
+
+    return (doc_decls / total_decls) * 100.0 if total_decls > 0 else 0.0
+
+
+def _run_cppcheck_job(base_env: dict[str, str]) -> None:
+    """Execute the ``cppcheck`` pre-commit job when explicitly enabled via ``C_CI_ENABLE_CPPCHECK=1``.
+
+    Args:
+        base_env (Dict[str, str]): Per-project isolated environment dictionary.
+    """
+    enabled = base_env.get("C_CI_ENABLE_CPPCHECK", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if enabled and is_tool("cppcheck"):
+        print("Running cppcheck...")
+        dirs = [d for d in ("src", "include") if os.path.isdir(d)]
+        if dirs:
+            cmd = [
+                "cppcheck",
+                "--enable=warning,performance,portability",
+                "--suppress=missingIncludeSystem",
+                "--suppress=unknownMacro",
+                "--suppress=unusedFunction",
+            ]
+            if os.path.isdir("include"):
+                cmd.extend(["-I", "include"])
+            cmd.extend(dirs)
+            run_cmd(cmd, env=base_env, check=False)
         else:
-            print("cppcheck not found. Skipping.")
-        sys.exit(0)
+            print("No src or include directory found. Skipping cppcheck.")
+    else:
+        print("cppcheck not found or disabled. Skipping.")
 
-    elif job == "build":
-        if not os.path.exists("CMakeLists.txt") and toolchain not in [
-            "msvc_2005_wine",
-            "msvc_2026_wine",
-        ]:
-            print("No CMakeLists.txt found in current directory. Skipping build.")
-            sys.exit(0)
 
-        if toolchain == "gcc" and has_gcc():
-            build_dir = ensure_build_dir("build_gcc")
-            env = os.environ.copy()
+def _run_build_job(toolchain: str | None, base_env: dict[str, str]) -> None:
+    """Execute the ``build`` pre-commit job for ``toolchain`` under an isolated lock and env.
+
+    Args:
+        toolchain (Optional[str]): Requested compiler toolchain name.
+        base_env (Dict[str, str]): Per-project isolated environment dictionary.
+    """
+    if not os.path.exists("CMakeLists.txt"):
+        print("No CMakeLists.txt found in current directory. Skipping build.")
+        return
+
+    slug = base_env["C_CI_PROJECT_SLUG"]
+
+    if toolchain == "gcc" and has_gcc():
+        build_dir = ensure_build_dir("build_gcc")
+        with project_lock(
+            os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+            label=f"{slug}:build_gcc",
+        ):
+            env = base_env.copy()
             env["CC"] = "gcc"
             run_cmd(
                 [
@@ -371,12 +808,13 @@ def main():
                 env=env,
             )
             run_cmd(["cmake", "--build", build_dir], env=env)
-        elif toolchain == "clang" and has_clang():
-            if not os.path.exists("CMakeLists.txt"):
-                print("No CMakeLists.txt found in current directory. Skipping build.")
-                sys.exit(0)
-            build_dir = ensure_build_dir("build_clang")
-            env = os.environ.copy()
+    elif toolchain == "clang" and has_clang():
+        build_dir = ensure_build_dir("build_clang")
+        with project_lock(
+            os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+            label=f"{slug}:build_clang",
+        ):
+            env = base_env.copy()
             env["CC"] = "clang"
             run_cmd(
                 [
@@ -391,37 +829,48 @@ def main():
                 env=env,
             )
             run_cmd(["cmake", "--build", build_dir], env=env)
-        elif toolchain == "msvc_2005_wine" and has_msvc_2005_wine():
-            if not os.path.exists("CMakeLists.txt"):
-                print("No CMakeLists.txt found in current directory. Skipping build.")
-                sys.exit(0)
-            ensure_build_dir("build_msvc2005_wine_static")
-            script_path = resolve_c_ci_script("build_msvc2005_wine.cmd")
-            if not script_path:
-                print("Could not find build_msvc2005_wine.cmd")
-                sys.exit(1)
-            run_cmd(["wine", "cmd", "/c", script_path])
-        elif toolchain == "msvc_2026_wine" and has_msvc_2026_wine():
-            if not os.path.exists("CMakeLists.txt"):
-                print("No CMakeLists.txt found in current directory. Skipping build.")
-                sys.exit(0)
-            sh_script = resolve_c_ci_script("build_msvc_wine.sh")
+    elif toolchain == "msvc_2005_wine" and has_msvc_2005_wine():
+        build_dir = ensure_build_dir("build_msvc2005_wine_static")
+        with project_lock(
+            os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+            label=f"{slug}:msvc_2005_wine",
+        ):
+            sh_script = resolve_c_ci_script("build_msvc2005_wine.sh")
             if sh_script and os.name != "nt":
-                ensure_build_dir("build_msvc_wine_shared")
-                ensure_build_dir("build_msvc_wine_static")
-                run_cmd(["sh", sh_script])
+                run_cmd(["sh", sh_script], env=base_env)
             else:
-                ensure_build_dir("build_msvc2026_wine_shared")
-                script_path = resolve_c_ci_script("build_msvc2026_wine.cmd")
+                script_path = resolve_c_ci_script("build_msvc2005_wine.cmd")
                 if not script_path:
-                    print("Could not find build_msvc2026_wine.cmd")
+                    print("Could not find build_msvc2005_wine.cmd")
                     sys.exit(1)
-                run_cmd(["wine", "cmd", "/c", script_path])
-        elif toolchain == "msvc" and has_msvc():
-            if not os.path.exists("CMakeLists.txt"):
-                print("No CMakeLists.txt found in current directory. Skipping build.")
-                sys.exit(0)
-            build_dir = ensure_build_dir("build_msvc")
+                run_cmd(["wine", "cmd", "/c", script_path], env=base_env)
+    elif toolchain == "msvc_2026_wine" and has_msvc_2026_wine():
+        sh_script = resolve_c_ci_script("build_msvc_wine.sh")
+        if sh_script and os.name != "nt":
+            shared_dir = ensure_build_dir("build_msvc_wine_shared")
+            ensure_build_dir("build_msvc_wine_static")
+            with project_lock(
+                os.path.join(os.path.realpath(shared_dir), ".cci_toolchain.lock"),
+                label=f"{slug}:msvc_2026_wine",
+            ):
+                run_cmd(["sh", sh_script], env=base_env)
+        else:
+            shared_dir = ensure_build_dir("build_msvc2026_wine_shared")
+            script_path = resolve_c_ci_script("build_msvc2026_wine.cmd")
+            if not script_path:
+                print("Could not find build_msvc2026_wine.cmd")
+                sys.exit(1)
+            with project_lock(
+                os.path.join(os.path.realpath(shared_dir), ".cci_toolchain.lock"),
+                label=f"{slug}:msvc_2026_wine",
+            ):
+                run_cmd(["wine", "cmd", "/c", script_path], env=base_env)
+    elif toolchain == "msvc" and has_msvc():
+        build_dir = ensure_build_dir("build_msvc")
+        with project_lock(
+            os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+            label=f"{slug}:build_msvc",
+        ):
             run_cmd(
                 [
                     "cmake",
@@ -431,12 +880,17 @@ def main():
                     build_dir,
                     "-DCMAKE_BUILD_TYPE=Debug",
                     "-DBUILD_TESTING=ON",
-                ]
+                ],
+                env=base_env,
             )
-            run_cmd(["cmake", "--build", build_dir])
-        elif toolchain == "mingw" and has_mingw():
-            build_dir = ensure_build_dir("build_mingw")
-            env = os.environ.copy()
+            run_cmd(["cmake", "--build", build_dir], env=base_env)
+    elif toolchain == "mingw" and has_mingw():
+        build_dir = ensure_build_dir("build_mingw")
+        with project_lock(
+            os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+            label=f"{slug}:build_mingw",
+        ):
+            env = base_env.copy()
             env["CC"] = "gcc"
             run_cmd(
                 [
@@ -453,9 +907,13 @@ def main():
                 env=env,
             )
             run_cmd(["cmake", "--build", build_dir], env=env)
-        elif toolchain == "cygwin" and has_cygwin():
-            build_dir = ensure_build_dir("build_cygwin")
-            env = os.environ.copy()
+    elif toolchain == "cygwin" and has_cygwin():
+        build_dir = ensure_build_dir("build_cygwin")
+        with project_lock(
+            os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+            label=f"{slug}:build_cygwin",
+        ):
+            env = base_env.copy()
             env["CC"] = "gcc"
             run_cmd(
                 [
@@ -470,67 +928,81 @@ def main():
                 env=env,
             )
             run_cmd(["cmake", "--build", build_dir], env=env)
-        elif toolchain == "msdos":
-            if not is_msdos_opted_in("."):
-                print(
-                    "MS-DOS testing not opted in (set msdos_testing: true in workflow or MSDOS_TESTING=1). Skipping."
-                )
-                sys.exit(0)
-            build_sh = resolve_c_ci_script("build_dos_watcom.sh")
-            if build_sh and is_tool("sh") and is_tool("cmake"):
-                run_cmd(["sh", build_sh])
-            else:
-                print(
-                    "OpenWatcom DOS build script or prerequisites not found on this host. Skipping."
-                )
+    elif toolchain == "msdos":
+        if not is_msdos_opted_in("."):
+            print(
+                "MS-DOS testing not opted in (set msdos_testing: true in workflow or MSDOS_TESTING=1). Skipping."
+            )
+            return
+        build_sh = resolve_c_ci_script("build_dos_watcom.sh")
+        if build_sh and is_tool("sh") and is_tool("cmake"):
+            run_cmd(["sh", build_sh], env=base_env)
         else:
             print(
-                f"Toolchain {toolchain} not found or not supported on this OS. Skipping build."
+                "OpenWatcom DOS build script or prerequisites not found on this host. Skipping."
             )
-        sys.exit(0)
+    else:
+        print(
+            f"Toolchain {toolchain} not found or not supported on this OS. Skipping build."
+        )
 
-    elif job == "test":
-        if toolchain == "msdos":
-            if not is_msdos_opted_in("."):
-                print(
-                    "MS-DOS testing not opted in (set msdos_testing: true in workflow or MSDOS_TESTING=1). Skipping."
-                )
-                sys.exit(0)
-            if not has_msdos_watcom():
-                print(
-                    "MS-DOS QEMU/Bento/OpenWatcom prerequisites not available on this host. Skipping."
-                )
-                sys.exit(0)
-            matrix_sh = resolve_c_ci_script("run_dos_watcom_matrix.sh")
-            os_targets = os.environ.get("MSDOS_VERSIONS", "msdos")
-            arch_targets = os.environ.get("MSDOS_ARCHS", "I86,I386")
-            run_cmd(
-                [
-                    "sh",
-                    matrix_sh,
-                    "--mode",
-                    "standalone",
-                    "--os",
-                    os_targets,
-                    "--arch",
-                    arch_targets,
-                    "--project",
-                    ".",
-                ]
+
+def _run_test_job(toolchain: str | None, base_env: dict[str, str]) -> None:
+    """Execute the ``test`` pre-commit job for ``toolchain`` under an isolated lock and env.
+
+    Args:
+        toolchain (Optional[str]): Requested compiler toolchain name.
+        base_env (Dict[str, str]): Per-project isolated environment dictionary.
+    """
+    if toolchain == "msdos":
+        if not is_msdos_opted_in("."):
+            print(
+                "MS-DOS testing not opted in (set msdos_testing: true in workflow or MSDOS_TESTING=1). Skipping."
             )
-            sys.exit(0)
+            return
+        if not has_msdos_watcom():
+            print(
+                "MS-DOS QEMU/Bento/OpenWatcom prerequisites not available on this host. Skipping."
+            )
+            return
+        matrix_sh = resolve_c_ci_script("run_dos_watcom_matrix.sh")
+        if not matrix_sh:
+            print("run_dos_watcom_matrix.sh not found. Skipping.")
+            return
+        os_targets = base_env.get("MSDOS_VERSIONS", "msdos")
+        arch_targets = base_env.get("MSDOS_ARCHS", "I86,I386")
+        run_cmd(
+            [
+                "sh",
+                matrix_sh,
+                "--mode",
+                "standalone",
+                "--os",
+                os_targets,
+                "--arch",
+                arch_targets,
+                "--project",
+                ".",
+            ],
+            env=base_env,
+        )
+        return
 
-        build_dir = f"build_{toolchain}"
-        if not os.path.exists(build_dir):
-            print(f"Build directory {build_dir} not found. Skipping test.")
-            sys.exit(0)
+    if toolchain in ("msvc_2005_wine", "msvc_2026_wine"):
+        print("Tests already run during build script.")
+        return
 
-        env = os.environ.copy()
-        if toolchain == "msvc_2005_wine" or toolchain == "msvc_2026_wine":
-            # The build script already runs tests
-            print("Tests already run during build script.")
-            sys.exit(0)
+    build_dir = f"build_{toolchain}"
+    if not os.path.exists(build_dir):
+        print(f"Build directory {build_dir} not found. Skipping test.")
+        return
 
+    slug = base_env["C_CI_PROJECT_SLUG"]
+    with project_lock(
+        os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+        label=f"{slug}:test_{toolchain}",
+    ):
+        env = base_env.copy()
         if toolchain == "mingw" and os.name != "nt":
             winepath = (
                 "/usr/lib/gcc/x86_64-w64-mingw32/13-win32;/usr/x86_64-w64-mingw32/lib;"
@@ -540,159 +1012,114 @@ def main():
 
         env["_NO_DEBUG_HEAP"] = "1"
         ctest_cfg = "Release" if toolchain == "clang" else "Debug"
-
         run_cmd(
-            ["ctest", "-C", ctest_cfg, "--output-on-failure"], cwd=build_dir, env=env
+            ["ctest", "-C", ctest_cfg, "--output-on-failure"],
+            cwd=build_dir,
+            env=env,
         )
 
-        # Run custom script for cdd-c or other repos that need extra test logic
-        if toolchain == "gcc" and os.path.exists(
-            os.path.join("scripts", "pre_commit.py")
+
+def _run_valgrind_job(toolchain: str | None, base_env: dict[str, str]) -> None:
+    """Execute the ``valgrind`` pre-commit job on Linux for ``gcc`` or ``clang``.
+
+    Args:
+        toolchain (Optional[str]): Requested compiler toolchain (``"gcc"`` or ``"clang"``).
+        base_env (Dict[str, str]): Per-project isolated environment dictionary.
+    """
+    is_supported = (
+        toolchain in ("gcc", "clang")
+        and is_tool("valgrind")
+        and sys.platform.startswith("linux")
+        and (
+            (toolchain == "gcc" and has_gcc()) or (toolchain == "clang" and has_clang())
+        )
+    )
+    if not is_supported:
+        print("Valgrind skipped.")
+        return
+
+    build_dir = f"build_{toolchain}"
+    if not os.path.exists(build_dir):
+        print(f"Build directory {build_dir} not found. Skipping valgrind.")
+        return
+
+    slug = base_env["C_CI_PROJECT_SLUG"]
+    with project_lock(
+        os.path.join(os.path.realpath(build_dir), ".cci_toolchain.lock"),
+        label=f"{slug}:valgrind_{toolchain}",
+    ):
+        print("Running valgrind on tests...")
+        env = base_env.copy()
+        env["RUNNING_UNDER_VALGRIND"] = "1"
+        for dp, _dn, filenames in os.walk(build_dir):
+            if "_deps" in dp:
+                continue
+            for file_name in filenames:
+                full_bin = os.path.join(dp, file_name)
+                if (
+                    "test" in file_name.lower()
+                    and os.access(full_bin, os.X_OK)
+                    and not file_name.endswith((".c", ".h", ".sh", ".py", ".lock"))
+                    and "parson" not in file_name.lower()
+                ):
+                    cmd = ["valgrind", "--leak-check=full", "--error-exitcode=1"]
+                    if os.path.exists(".valgrind.supp"):
+                        cmd.append(
+                            f"--suppressions={os.path.abspath('.valgrind.supp')}"
+                        )
+                    rel_f = os.path.relpath(full_bin, build_dir)
+                    cmd.append("." + os.sep + rel_f)
+                    run_cmd(cmd, cwd=build_dir, env=env)
+        print("Valgrind clean.")
+
+
+def _run_shields_job(base_env: dict[str, str]) -> None:
+    """Update documentation and test coverage shields in ``README.md``.
+
+    Args:
+        base_env (Dict[str, str]): Per-project isolated environment dictionary.
+    """
+    if os.path.exists(os.path.join("scripts", "pre_commit.py")):
+        print("Running repo-specific pre_commit.py for shields...")
+        run_cmd(
+            [sys.executable, os.path.join("scripts", "pre_commit.py"), "shields"],
+            env=base_env,
+        )
+        return
+    if os.path.exists(os.path.join("scripts", "update_shields.py")):
+        print("Running custom scripts/update_shields.py...")
+        run_cmd(
+            [sys.executable, os.path.join("scripts", "update_shields.py")],
+            env=base_env,
+        )
+        return
+    if os.path.exists(os.path.join("scripts", "update_badges.py")):
+        print("Running custom scripts/update_badges.py...")
+        run_cmd(
+            [sys.executable, os.path.join("scripts", "update_badges.py")],
+            env=base_env,
+        )
+        return
+    if os.path.exists(os.path.join("scripts", "update_badges.sh")):
+        print("Running custom scripts/update_badges.sh...")
+        bash_bin = (
+            "C:\\Program Files\\Git\\bin\\bash.exe"
+            if os.name == "nt"
+            else (shutil.which("bash") or "sh")
+        )
+        run_cmd([bash_bin, os.path.join("scripts", "update_badges.sh")], env=base_env)
+        return
+
+    print("Updating generic shields...")
+    doc_cov = _compute_header_doc_coverage("include")
+
+    test_cov: float | None = None
+    if os.name != "nt" and is_tool("gcovr") and os.path.exists("build_gcc"):
+        slug = base_env["C_CI_PROJECT_SLUG"]
+        with project_lock(
+            os.path.join(os.path.realpath("build_gcc"), ".cci_toolchain.lock"),
+            label=f"{slug}:shields_gcovr",
         ):
-            print("Running repo-specific test script...")
-            # For cdd-c, we might just call shields script instead, but let's see.
-
-        sys.exit(0)
-
-    elif job == "valgrind":
-        if (
-            toolchain in ("gcc", "clang")
-            and is_tool("valgrind")
-            and sys.platform.startswith("linux")
-        ):
-            if (toolchain == "gcc" and has_gcc()) or (
-                toolchain == "clang" and has_clang()
-            ):
-                build_dir = f"build_{toolchain}"
-                if not os.path.exists(build_dir):
-                    print(f"Build directory {build_dir} not found. Skipping valgrind.")
-                    sys.exit(0)
-                print("Running valgrind on tests...")
-                env = os.environ.copy()
-                env["RUNNING_UNDER_VALGRIND"] = "1"
-                for dp, dn, filenames in os.walk(build_dir):
-                    if "_deps" in dp:
-                        continue
-                    for f in filenames:
-                        if (
-                            "test" in f.lower()
-                            and os.access(os.path.join(dp, f), os.X_OK)
-                            and not f.endswith(".c")
-                            and not f.endswith(".h")
-                            and not f.endswith(".sh")
-                            and not f.endswith(".py")
-                            and "parson" not in f.lower()
-                        ):
-                            cmd = [
-                                "valgrind",
-                                "--leak-check=full",
-                                "--error-exitcode=1",
-                            ]
-                            if os.path.exists(".valgrind.supp"):
-                                cmd.append(
-                                    f"--suppressions={os.path.abspath('.valgrind.supp')}"
-                                )
-                            cmd.append(os.path.join(dp, f))
-                            # Run the test relative to build_dir so it doesn't corrupt repo root
-                            rel_f = os.path.relpath(os.path.join(dp, f), build_dir)
-                            cmd[-1] = "." + os.sep + rel_f
-                            run_cmd(cmd, cwd=build_dir, env=env)
-                print("Valgrind clean.")
-            else:
-                print("Valgrind skipped.")
-        else:
-            print("Valgrind skipped.")
-        sys.exit(0)
-
-    elif job == "shields":
-        # Check if there is a custom shields script
-        if os.path.exists(os.path.join("scripts", "pre_commit.py")):
-            print("Running repo-specific pre_commit.py for shields...")
-            run_cmd(
-                [sys.executable, os.path.join("scripts", "pre_commit.py"), "shields"]
-            )
-            sys.exit(0)
-        elif os.path.exists(os.path.join("scripts", "update_shields.py")):
-            print("Running custom scripts/update_shields.py...")
-            run_cmd([sys.executable, os.path.join("scripts", "update_shields.py")])
-            sys.exit(0)
-        elif os.path.exists(os.path.join("scripts", "update_badges.py")):
-            print("Running custom scripts/update_badges.py...")
-            run_cmd([sys.executable, os.path.join("scripts", "update_badges.py")])
-            sys.exit(0)
-        elif os.path.exists(os.path.join("scripts", "update_badges.sh")):
-            print("Running custom scripts/update_badges.sh...")
-            run_cmd(
-                [
-                    "C:\\Program Files\\Git\\bin\\bash.exe",
-                    os.path.join("scripts", "update_badges.sh"),
-                ]
-            )
-            sys.exit(0)
-
-        # Fallback generic shields
-        print("Updating generic shields...")
-        doc_cov = 0.0
-        total_decls = 0
-        doc_decls = 0
-        if os.path.exists("include"):
-            for root, _, files in os.walk("include"):
-                for file in files:
-                    if file.endswith(".h"):
-                        with open(
-                            os.path.join(root, file),
-                            "r",
-                            encoding="utf-8",
-                            errors="ignore",
-                        ) as f:
-                            lines = f.readlines()
-                        for i, line in enumerate(lines):
-                            if not line or line[0].isspace():
-                                continue
-                            s = line.strip()
-                            if (
-                                not s
-                                or s.startswith("#")
-                                or s.startswith("/*")
-                                or s.startswith("*")
-                                or s.startswith("//")
-                            ):
-                                continue
-                            is_decl = False
-                            if "_API" in s or "_EXPORT" in s:
-                                is_decl = True
-                            elif s.startswith("extern ") and "(" in s:
-                                is_decl = True
-                            elif (
-                                s.startswith("void ")
-                                or s.startswith("int ")
-                                or s.startswith("char ")
-                                or s.startswith("ui_error_t ")
-                                or s.startswith("bool ")
-                                or s.startswith("ui_bool_t ")
-                            ) and "(" in s:
-                                is_decl = True
-                            elif re.match(
-                                r"^(?:typedef\s+)?struct\s+[a-zA-Z0-9_]+\s*\{", s
-                            ):
-                                is_decl = True
-                            elif re.match(
-                                r"^(?:typedef\s+)?enum\s+[a-zA-Z0-9_]+\s*\{", s
-                            ):
-                                is_decl = True
-
-                            if is_decl:
-                                total_decls += 1
-                                j = i - 1
-                                while j >= 0 and lines[j].strip() == "":
-                                    j -= 1
-                                if j >= 0 and ("*/" in lines[j] or "//" in lines[j]):
-                                    doc_decls += 1
-        if total_decls > 0:
-            doc_cov = (doc_decls / total_decls) * 100.0
-
-        test_cov = None
-        if os.name != "nt" and is_tool("gcovr") and os.path.exists("build_gcc"):
             cmd = [
                 "gcovr",
                 "-r",
@@ -710,66 +1137,77 @@ def main():
                 cmd,
                 capture_output=True,
                 text=True,
+                env=base_env,
+                check=False,
             )
             if res.returncode == 0:
                 match = re.search(r"lines:\s+([0-9.]+)%", res.stdout)
                 if match:
                     test_cov = float(match.group(1))
 
-        def get_color(pct):
-            """Determine the color for the badge based on percentage.
+    doc_color = get_badge_color(doc_cov)
+    doc_shield = f"[![Doc Coverage](https://img.shields.io/badge/docs-{doc_cov:.0f}%25-{doc_color}.svg)](#)"
 
-            Args:
-                pct (float): The coverage percentage.
+    test_shield = ""
+    if test_cov is not None:
+        test_color = get_badge_color(test_cov)
+        test_shield = f"[![Test Coverage](https://img.shields.io/badge/coverage-{test_cov:.0f}%25-{test_color}.svg)](#)"
 
-            Returns:
-                str: The color name for the shield.
-            """
-            if pct >= 90:
-                return "brightgreen"
-            if pct >= 80:
-                return "green"
-            if pct >= 70:
-                return "yellowgreen"
-            if pct >= 60:
-                return "yellow"
-            return "red"
+    if os.path.exists("README.md"):
+        with open("README.md", "r", encoding="utf-8") as fh:
+            readme = fh.read()
 
-        doc_color = get_color(doc_cov)
-        doc_shield = f"[![Doc Coverage](https://img.shields.io/badge/docs-{doc_cov:.0f}%25-{doc_color}.svg)](#)"
+        readme = re.sub(
+            r"\[?!\[doc[ _]?coverage\]\(.*?\)\]?(?:\(.*?\))?\n?",
+            "",
+            readme,
+            flags=re.IGNORECASE,
+        )
+        readme = re.sub(
+            r"\[?!\[test[ _]?coverage\]\(.*?\)\]?(?:\(.*?\))?\n?",
+            "",
+            readme,
+            flags=re.IGNORECASE,
+        )
 
-        test_shield = ""
-        if test_cov is not None:
-            test_color = get_color(test_cov)
-            test_shield = f"[![Test Coverage](https://img.shields.io/badge/coverage-{test_cov:.0f}%25-{test_color}.svg)](#)"
+        license_regex = r"(\[!\[License\].*?\]\(.*?\)\n?)"
+        insert_str = r"\1" + doc_shield + "\n"
+        if test_shield:
+            insert_str += test_shield + "\n"
 
-        if os.path.exists("README.md"):
-            with open("README.md", "r", encoding="utf-8") as f:
-                readme = f.read()
+        readme = re.sub(license_regex, insert_str, readme, count=1)
 
-            readme = re.sub(
-                r"\[?!\[doc[ _]?coverage\]\(.*?\)\]?(?:\(.*?\))?\n?",
-                "",
-                readme,
-                flags=re.IGNORECASE,
-            )
-            readme = re.sub(
-                r"\[?!\[test[ _]?coverage\]\(.*?\)\]?(?:\(.*?\))?\n?",
-                "",
-                readme,
-                flags=re.IGNORECASE,
-            )
+        with open("README.md", "w", encoding="utf-8") as fh:
+            fh.write(readme)
 
-            license_regex = r"(\[!\[License\].*?\]\(.*?\)\n?)"
-            insert_str = r"\1" + doc_shield + "\n"
-            if test_shield:
-                insert_str += test_shield + "\n"
 
-            readme = re.sub(license_regex, insert_str, readme, count=1)
+def main() -> None:
+    """Parse CLI arguments and dispatch the requested pre-commit matrix job."""
+    if len(sys.argv) < 2:
+        print(
+            "Usage: python precommit_matrix.py [cppcheck|build|test|valgrind|shields] [toolchain]"
+        )
+        sys.exit(1)
 
-            with open("README.md", "w", encoding="utf-8") as f:
-                f.write(readme)
-        sys.exit(0)
+    job = sys.argv[1]
+    toolchain = sys.argv[2] if len(sys.argv) > 2 else None
+    isolated_env = prepare_isolated_env(".")
+
+    if job == "cppcheck":
+        _run_cppcheck_job(isolated_env)
+    elif job == "build":
+        _run_build_job(toolchain, isolated_env)
+    elif job == "test":
+        _run_test_job(toolchain, isolated_env)
+    elif job == "valgrind":
+        _run_valgrind_job(toolchain, isolated_env)
+    elif job == "shields":
+        _run_shields_job(isolated_env)
+    else:
+        print(f"Unknown job: {job}")
+        sys.exit(1)
+
+    sys.exit(0)
 
 
 if __name__ == "__main__":

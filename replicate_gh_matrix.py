@@ -17,17 +17,57 @@ It handles cross-platform execution intelligently:
 - Supports standalone workflow jobs like memory-check (ASAN / Valgrind).
 """
 
+from __future__ import annotations
+
+import argparse
 import json
 import os
-import sys
-import yaml
 import shutil
-import argparse
 import subprocess
-from typing import List, Dict, Any, Optional
+import sys
+from typing import Any
+
+import yaml
+
+from precommit_matrix import (
+    compute_project_port_base,
+    compute_project_slug,
+    prepare_isolated_env,
+    sanitize_identifier,
+)
 
 
-def _normalize_msdos_jobs(with_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _docker_isolation_flags(source_dir: str, job_tag: str) -> list[str]:
+    """Build project-prefixed Docker ``--name`` and isolation ``-e`` arguments.
+
+    Args:
+        source_dir (str): Path to the CMake project source directory.
+        job_tag (str): Short job identifier (e.g., ``"wasm"``, ``"mingw"``, ``"msdos_4_0"``).
+
+    Returns:
+        List[str]: CLI flags appended after ``["docker", "run", "--rm"]``.
+    """
+    proj_name, cwd_hash, slug = compute_project_slug(source_dir)
+    port_base = compute_project_port_base(cwd_hash)
+    clean_tag = sanitize_identifier(job_tag, fallback="job")[:24]
+    container_name = f"{slug}_{clean_tag}_{os.getpid()}"
+    return [
+        "--name",
+        container_name,
+        "-e",
+        f"C_CI_PROJECT_NAME={proj_name}",
+        "-e",
+        f"C_CI_CWD_HASH={cwd_hash}",
+        "-e",
+        f"C_CI_PROJECT_SLUG={slug}",
+        "-e",
+        f"C_CI_PORT_BASE={port_base}",
+        "-e",
+        f"C_CI_TEST_PORT={port_base}",
+    ]
+
+
+def _normalize_msdos_jobs(with_cfg: dict[str, Any]) -> list[dict[str, Any]]:
     """Construct parallel MS-DOS matrix job definitions from caller `with` inputs.
 
     Args:
@@ -82,7 +122,7 @@ def _normalize_msdos_jobs(with_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         "freedos-1.3": ("freedos", "FreeDOS 1.3"),
     }
 
-    msdos_jobs: List[Dict[str, Any]] = []
+    msdos_jobs: list[dict[str, Any]] = []
     for item in version_items:
         key = item.lower()
         if key not in canonical:
@@ -131,8 +171,8 @@ def _parse_bool_flag(value: Any, default: bool = False) -> bool:
 
 
 def load_matrix(
-    yaml_path: str, enable_msdos: Optional[bool] = None
-) -> List[Dict[str, Any]]:
+    yaml_path: str, enable_msdos: bool | None = None
+) -> list[dict[str, Any]]:
     """Load the GitHub Actions workflow YAML and extract matrix jobs.
 
     If yaml_path is a calling workflow (e.g., ci.yml) that invokes c-cmake-ci.yml,
@@ -152,9 +192,9 @@ def load_matrix(
         workflow = yaml.safe_load(f) or {}
 
     jobs_dict = workflow.get("jobs", {})
-    supported_jobs: List[Dict[str, Any]] = []
-    caller_with: Dict[str, Any] = {}
-    for _job_id, job_data in jobs_dict.items():
+    supported_jobs: list[dict[str, Any]] = []
+    caller_with: dict[str, Any] = {}
+    for job_data in jobs_dict.values():
         if isinstance(job_data, dict) and isinstance(job_data.get("with"), dict):
             caller_with.update(job_data["with"])
 
@@ -251,7 +291,7 @@ def load_matrix(
     return supported_jobs
 
 
-def print_jobs(jobs: List[Dict[str, Any]]) -> None:
+def print_jobs(jobs: list[dict[str, Any]]) -> None:
     """Print the list of available jobs to the console.
 
     Args:
@@ -266,7 +306,7 @@ def print_jobs(jobs: List[Dict[str, Any]]) -> None:
     print("-" * 70)
 
 
-def _run_emscripten_in_docker(job: Dict[str, Any], source_dir: str) -> None:
+def _run_emscripten_in_docker(job: dict[str, Any], source_dir: str) -> None:
     """Run a WebAssembly / Emscripten job inside an emscripten/emsdk Docker container.
 
     Args:
@@ -279,7 +319,10 @@ def _run_emscripten_in_docker(job: Dict[str, Any], source_dir: str) -> None:
         sys.exit(1)
 
     docker_check = subprocess.run(
-        ["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ["docker", "info"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
     )
     if docker_check.returncode != 0:
         print("Docker daemon not running; skipping")
@@ -318,7 +361,8 @@ def _run_emscripten_in_docker(job: Dict[str, Any], source_dir: str) -> None:
 
         cmake_args.extend(shlex.split(job["cmake_configure_flags"]))
 
-    extra_mounts = []
+    extra_mounts: list[str] = []
+    setup_steps: list[str] = []
     parent_dir = os.path.dirname(os.path.abspath(source_dir))
     for dep in [
         "cdd-c",
@@ -350,17 +394,17 @@ def _run_emscripten_in_docker(job: Dict[str, Any], source_dir: str) -> None:
                 "-DCMAKE_TOOLCHAIN_FILE=/workspace/vcpkg/scripts/buildsystems/vcpkg.cmake"
             )
 
-    cmd_str = (
-        " ".join(cmake_args)
-        + f" && cmake --build {container_build} --config {build_type}"
-        + f" && cd {container_build} && ctest -C {build_type} --output-on-failure"
-    )
+    all_steps = setup_steps + [
+        " ".join(cmake_args),
+        f"cmake --build {container_build} --config {build_type}",
+        f"cd {container_build} && ctest -C {build_type} --output-on-failure",
+    ]
+    cmd_str = " && ".join(all_steps)
 
     docker_cmd = (
-        [
-            "docker",
-            "run",
-            "--rm",
+        ["docker", "run", "--rm"]
+        + _docker_isolation_flags(source_dir, "wasm")
+        + [
             "-v",
             f"{os.path.abspath(source_dir)}:{container_src}",
         ]
@@ -376,7 +420,7 @@ def _run_emscripten_in_docker(job: Dict[str, Any], source_dir: str) -> None:
     )
 
     print(f"\n> Executing Docker command:\n{' '.join(docker_cmd)}")
-    res = subprocess.run(docker_cmd)
+    res = subprocess.run(docker_cmd, check=False)
     if res.returncode != 0:
         print("\nEmscripten Docker execution failed!")
         sys.exit(res.returncode)
@@ -385,7 +429,7 @@ def _run_emscripten_in_docker(job: Dict[str, Any], source_dir: str) -> None:
 
 
 def _run_linux_in_docker(
-    job: Dict[str, Any], source_dir: str, run_valgrind: bool = True
+    job: dict[str, Any], source_dir: str, run_valgrind: bool = True
 ) -> None:
     """Run a Linux CI job inside a Docker container.
 
@@ -400,7 +444,10 @@ def _run_linux_in_docker(
         sys.exit(1)
 
     docker_check = subprocess.run(
-        ["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ["docker", "info"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
     )
     if docker_check.returncode != 0:
         print("Docker socket not running; skipping")
@@ -450,6 +497,7 @@ def _run_linux_in_docker(
         ["docker", "image", "inspect", "c-ci-ubuntu:latest"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        check=False,
     )
     has_local_image = (img_check.returncode == 0) and not is_alpine
 
@@ -517,10 +565,9 @@ def _run_linux_in_docker(
     cmd_str = " && ".join(all_commands)
 
     docker_cmd = (
-        [
-            "docker",
-            "run",
-            "--rm",
+        ["docker", "run", "--rm"]
+        + _docker_isolation_flags(source_dir, f"linux_{job_slug}")
+        + [
             "-v",
             f"{os.path.abspath(source_dir)}:{container_src}",
         ]
@@ -536,7 +583,7 @@ def _run_linux_in_docker(
     )
 
     print(f"\n> Executing Docker command:\n{' '.join(docker_cmd)}")
-    res = subprocess.run(docker_cmd)
+    res = subprocess.run(docker_cmd, check=False)
     if res.returncode != 0:
         print("\nDocker execution failed!")
         sys.exit(res.returncode)
@@ -544,20 +591,23 @@ def _run_linux_in_docker(
         print("\nAll tests passed successfully in Docker!")
 
 
-def _run_memory_check_in_docker(job: Dict[str, Any], source_dir: str) -> None:
+def _run_memory_check_in_docker(job: dict[str, Any], source_dir: str) -> None:
     """Run memory-check (ASAN & Valgrind) inside Docker.
 
     Args:
         job (Dict[str, Any]): Dictionary containing job configurations.
         source_dir (str): Path to the source directory to build.
     """
-    print(f"Replicating Memory-Check (ASAN & Valgrind) in Docker")
+    print("Replicating Memory-Check (ASAN & Valgrind) in Docker")
     if not shutil.which("docker"):
         print("Error: 'docker' is required but not found in PATH.")
         sys.exit(1)
 
     docker_check = subprocess.run(
-        ["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ["docker", "info"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
     )
     if docker_check.returncode != 0:
         print("Docker socket not running; skipping")
@@ -568,6 +618,7 @@ def _run_memory_check_in_docker(job: Dict[str, Any], source_dir: str) -> None:
         ["docker", "image", "inspect", "c-ci-ubuntu:latest"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        check=False,
     )
     image = "c-ci-ubuntu:latest" if img_check.returncode == 0 else "ubuntu:24.04"
     pkg_cmd = (
@@ -575,7 +626,6 @@ def _run_memory_check_in_docker(job: Dict[str, Any], source_dir: str) -> None:
         if img_check.returncode == 0
         else "apt-get update -yqq && apt-get install -yqq build-essential cmake clang gcc g++ dos2unix libsqlite3-dev git valgrind && "
     )
-    extra_mounts = []
 
     cmd_str = (
         f"{pkg_cmd}"
@@ -585,12 +635,11 @@ def _run_memory_check_in_docker(job: Dict[str, Any], source_dir: str) -> None:
         "cd /workspace/build_asan_docker && ctest --output-on-failure"
     )
 
-    extra_mounts = []
+    extra_mounts: list[str] = []
     docker_cmd = (
-        [
-            "docker",
-            "run",
-            "--rm",
+        ["docker", "run", "--rm"]
+        + _docker_isolation_flags(source_dir, "asan_memcheck")
+        + [
             "-v",
             f"{os.path.abspath(source_dir)}:{container_src}",
         ]
@@ -606,7 +655,7 @@ def _run_memory_check_in_docker(job: Dict[str, Any], source_dir: str) -> None:
     )
 
     print(f"\n> Executing Docker command:\n{' '.join(docker_cmd)}")
-    res = subprocess.run(docker_cmd)
+    res = subprocess.run(docker_cmd, check=False)
     if res.returncode != 0:
         print("\nMemory-check (ASAN) failed!")
         sys.exit(res.returncode)
@@ -614,7 +663,7 @@ def _run_memory_check_in_docker(job: Dict[str, Any], source_dir: str) -> None:
         print("\nMemory-check passed successfully!")
 
 
-def _run_mingw_in_docker(job: Dict[str, Any], source_dir: str) -> None:
+def _run_mingw_in_docker(job: dict[str, Any], source_dir: str) -> None:
     """Run MinGW cross-compilation inside Docker with x86_64-w64-mingw32-gcc and wine.
 
     Args:
@@ -642,6 +691,7 @@ def _run_mingw_in_docker(job: Dict[str, Any], source_dir: str) -> None:
         ["docker", "image", "inspect", "c-ci-ubuntu:latest"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        check=False,
     )
     image = "c-ci-ubuntu:latest" if img_check.returncode == 0 else "ubuntu:24.04"
 
@@ -652,11 +702,10 @@ def _run_mingw_in_docker(job: Dict[str, Any], source_dir: str) -> None:
     )
     extra_mounts = []
     user_vcpkg = os.path.expanduser("~/repos/vcpkg")
-    if deps == "VCPKG":
-        if os.path.exists(
-            os.path.join(user_vcpkg, "scripts", "buildsystems", "vcpkg.cmake")
-        ):
-            extra_mounts.extend(["-v", f"{user_vcpkg}:/vcpkg"])
+    if deps == "VCPKG" and os.path.exists(
+        os.path.join(user_vcpkg, "scripts", "buildsystems", "vcpkg.cmake")
+    ):
+        extra_mounts.extend(["-v", f"{user_vcpkg}:/vcpkg"])
 
     cmake_args = [
         "cmake",
@@ -686,10 +735,9 @@ def _run_mingw_in_docker(job: Dict[str, Any], source_dir: str) -> None:
     cmd_str = f"{pkg_cmd}{' '.join(cmake_args)} && {build_cmd} && {test_cmd}"
 
     docker_cmd = (
-        [
-            "docker",
-            "run",
-            "--rm",
+        ["docker", "run", "--rm"]
+        + _docker_isolation_flags(source_dir, "mingw")
+        + [
             "-v",
             f"{os.path.abspath(source_dir)}:{container_src}",
         ]
@@ -705,7 +753,7 @@ def _run_mingw_in_docker(job: Dict[str, Any], source_dir: str) -> None:
     )
 
     print(f"\n> Executing Docker command:\n{' '.join(docker_cmd)}")
-    res = subprocess.run(docker_cmd)
+    res = subprocess.run(docker_cmd, check=False)
     if res.returncode != 0:
         print("\nMinGW Docker execution failed!")
         sys.exit(res.returncode)
@@ -713,7 +761,7 @@ def _run_mingw_in_docker(job: Dict[str, Any], source_dir: str) -> None:
         print("\nMinGW tests passed successfully in Docker!")
 
 
-def _run_linux_in_wsl(job: Dict[str, Any], source_dir: str) -> None:
+def _run_linux_in_wsl(job: dict[str, Any], source_dir: str) -> None:
     """Run a Linux CI job using Windows Subsystem for Linux (WSL).
 
     Args:
@@ -767,10 +815,8 @@ def _run_linux_in_wsl(job: Dict[str, Any], source_dir: str) -> None:
         "--config",
         build_type,
         "--parallel",
-        "1" if (is_msvc and host_os != "win32") else "4",
+        "4",
     ]
-    if is_msvc and host_os != "win32":
-        build_args.append("--verbose")
     ctest_args = ["ctest", "-C", build_type, "--output-on-failure"]
 
     cmd_str = (
@@ -785,7 +831,7 @@ def _run_linux_in_wsl(job: Dict[str, Any], source_dir: str) -> None:
     wsl_cmd = ["wsl", "--exec", "bash", "-c", cmd_str]
 
     print(f"\n> Executing WSL command:\n{' '.join(wsl_cmd)}")
-    res = subprocess.run(wsl_cmd, cwd=source_dir)
+    res = subprocess.run(wsl_cmd, cwd=source_dir, check=False)
     if res.returncode != 0:
         print("\nWSL execution failed!")
         sys.exit(res.returncode)
@@ -793,7 +839,7 @@ def _run_linux_in_wsl(job: Dict[str, Any], source_dir: str) -> None:
         print("\nAll tests passed successfully in WSL!")
 
 
-def _resolve_bento_checkout(source_dir: str, c_ci_dir: str) -> Optional[str]:
+def _resolve_bento_checkout(source_dir: str, c_ci_dir: str) -> str | None:
     """Locate a local `bento` repository checkout containing `msdos-builder.sh`.
 
     Args:
@@ -816,7 +862,7 @@ def _resolve_bento_checkout(source_dir: str, c_ci_dir: str) -> Optional[str]:
     return None
 
 
-def _run_msdos_job(job: Dict[str, Any], source_dir: str) -> None:
+def _run_msdos_job(job: dict[str, Any], source_dir: str) -> None:
     """Execute an OpenWatcom v2 + Bento/QEMU MS-DOS job natively or via Docker.
 
     Args:
@@ -856,7 +902,7 @@ def _run_msdos_job(job: Dict[str, Any], source_dir: str) -> None:
     )
 
     if can_run_natively and bento_dir is not None:
-        env = os.environ.copy()
+        env = prepare_isolated_env(abs_source)
         env["DOS_BUILD_TYPE"] = str(job.get("build_type", "Debug"))
         env["DOS_PROJECT_NAME"] = str(job.get("project_name", ""))
         env["DOS_AUTO_TEST_FLAG"] = (
@@ -929,6 +975,7 @@ def _run_msdos_job(job: Dict[str, Any], source_dir: str) -> None:
             )
             docker_cmd = (
                 ["docker", "run", "--rm"]
+                + _docker_isolation_flags(abs_source, f"msdos_{os_target}")
                 + mounts
                 + [
                     "-e",
@@ -959,7 +1006,7 @@ def _run_msdos_job(job: Dict[str, Any], source_dir: str) -> None:
 
 
 def run_job(
-    job: Dict[str, Any],
+    job: dict[str, Any],
     source_dir: str,
     use_wsl: bool = False,
     run_valgrind: bool = True,
@@ -998,12 +1045,9 @@ def run_job(
             _run_mingw_in_docker(job, source_dir)
             return
 
-    if compiler == "cygwin":
-        if host_os != "win32":
-            print(
-                f"Skipping Cygwin job: {job.get('name')} (requires Windows/Cygwin host)"
-            )
-            return
+    if compiler == "cygwin" and host_os != "win32":
+        print(f"Skipping Cygwin job: {job.get('name')} (requires Windows/Cygwin host)")
+        return
 
     deps = job.get("deps", "FETCHCONTENT")
     if (
@@ -1019,9 +1063,10 @@ def run_job(
 
     is_msvc = compiler == "msvc" and os_name.startswith("windows")
     is_apple_clang = compiler == "clang" and os_name.startswith("macos")
-    is_linux = (
-        os_name.startswith("ubuntu") or os_name.startswith("alpine")
-    ) and compiler in ("gcc", "clang")
+    is_linux = os_name.startswith(("ubuntu", "alpine")) and compiler in (
+        "gcc",
+        "clang",
+    )
 
     # Delegate Linux jobs to Docker or WSL if we are not on a Linux host
     if is_linux and host_os != "linux":
@@ -1068,9 +1113,9 @@ def run_job(
             try:
                 shutil.rmtree(build_dir)
                 break
-            except Exception:
+            except OSError:
                 time.sleep(1)
-    env = os.environ.copy()
+    env = prepare_isolated_env(source_dir)
 
     cmake_args = [
         "cmake",
@@ -1149,17 +1194,27 @@ def run_job(
                 print(f"Error: MSVC_WINE_PATH not found at {msvc_wine_path}")
                 sys.exit(1)
 
-            wine_prefix = os.environ.get(
-                "WINEPREFIX", os.path.expanduser("~/.wine_cdd_c")
+            wine_sh = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "build_msvc_wine.sh"
             )
-            env["WINEPREFIX"] = wine_prefix
+            if os.path.isfile(wine_sh) and shutil.which("sh"):
+                subprocess.run(
+                    ["sh", wine_sh, "--print-isolation", "--bootstrap-wine"],
+                    cwd=os.path.abspath(source_dir),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            elif shutil.which("wineserver"):
+                os.makedirs(env["WINEPREFIX"], exist_ok=True)
+                subprocess.run(
+                    ["wineserver", "-p"],
+                    env=env,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             env["MVK_CONFIG_LOG_LEVEL"] = "0"
-            import time
-
-            subprocess.run(["wineserver", "-k"], env=env, stderr=subprocess.DEVNULL)
-            subprocess.run(["wineserver", "-w"], env=env, stderr=subprocess.DEVNULL)
-            time.sleep(1)
-            subprocess.run(["wineserver", "-p"], env=env, stderr=subprocess.DEVNULL)
 
             cmake_args.extend(
                 [
@@ -1217,7 +1272,7 @@ def run_job(
     stdbuf_cmd = (
         ["stdbuf", "-oL", "-eL"] if shutil.which("stdbuf") else []
     ) + cmake_args
-    res = subprocess.run(stdbuf_cmd, env=env)
+    res = subprocess.run(stdbuf_cmd, env=env, check=False)
     if res.returncode != 0:
         print("CMake Configure failed!")
         sys.exit(res.returncode)
@@ -1232,12 +1287,12 @@ def run_job(
         "1" if (is_msvc and host_os != "win32") else "4",
     ]
     print(f"\n> Running CMake Build:\n{' '.join(build_args)}")
-    res = subprocess.run(build_args, env=env)
+    res = subprocess.run(build_args, env=env, check=False)
     if res.returncode != 0:
         print("CMake Build failed!")
         sys.exit(res.returncode)
 
-    print(f"\n> Running Tests (CTest)")
+    print("\n> Running Tests (CTest)")
     ctest_env = env.copy()
 
     if is_msvc and host_os != "win32":
@@ -1273,6 +1328,7 @@ def run_job(
                 [gcc_path, "-print-file-name=libgcc_s_seh-1.dll"],
                 capture_output=True,
                 text=True,
+                check=False,
             )
             dll_path = res_lib.stdout.strip()
             if os.path.exists(dll_path):
@@ -1294,7 +1350,7 @@ def run_job(
         ctest_env["WINEDEBUG"] = "-all"
 
     ctest_args = ["ctest", "-C", build_type, "--output-on-failure"]
-    res = subprocess.run(ctest_args, cwd=build_dir, env=ctest_env)
+    res = subprocess.run(ctest_args, cwd=build_dir, env=ctest_env, check=False)
 
     if res.returncode != 0:
         print("\nTests failed!")
@@ -1360,7 +1416,7 @@ def main() -> None:
         print(f"Error: Workflow YAML not found at {args.yaml}")
         sys.exit(1)
 
-    enable_msdos: Optional[bool] = None
+    enable_msdos: bool | None = None
     if args.msdos:
         enable_msdos = True
     elif args.no_msdos:
@@ -1380,9 +1436,9 @@ def main() -> None:
     if args.all:
         failed_jobs = []
         for i, job in enumerate(jobs):
-            print(f"\n============================================================")
+            print("\n============================================================")
             print(f"Running Job [{i}]: {job.get('name')}")
-            print(f"============================================================")
+            print("============================================================")
             try:
                 run_job(job, args.source, use_wsl=args.wsl, run_valgrind=run_valgrind)
             except SystemExit as e:

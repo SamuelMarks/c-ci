@@ -65,8 +65,9 @@ Vagrant.configure("2") do |config|
   # Only insert SSH keys on targets that actually use SSH.
   config.ssh.insert_key = false
 
-  # Define the FreeDOS (16-bit / 32-bit x86 DOS) guest (optionally scoped per repo)
-  freedos_vm_name = DosOpenWatcomCI.resolve_vagrant_vm_name("freedos")
+  # Define the FreeDOS (16-bit / 32-bit x86 DOS) guest (scoped per repo by default)
+  target_project_dir = ENV["CMAKE_PROJECT_DIR"]
+  freedos_vm_name = DosOpenWatcomCI.resolve_vagrant_vm_name("freedos", project_dir: target_project_dir)
   config.vm.define freedos_vm_name, primary: true do |t|
     t.vm.box = ENV["FREEDOS_BOX"] || "bento/freedos"
     t.vm.guest = :freedos
@@ -80,7 +81,18 @@ Vagrant.configure("2") do |config|
       serial_host,
       default_port: 2323,
       env_var: "FREEDOS_SERIAL_PORT",
-      state_filename: "#{freedos_vm_name}_serial_port"
+      state_filename: "#{freedos_vm_name}_serial_port",
+      os_key: "freedos",
+      project_dir: target_project_dir
+    )
+    qemu_ssh_port = DosOpenWatcomCI.resolve_qemu_ssh_port(
+      __dir__,
+      serial_host,
+      default_port: 52_323,
+      env_var: "FREEDOS_QEMU_SSH_PORT",
+      state_filename: "#{freedos_vm_name}_ssh_port",
+      os_key: "freedos",
+      project_dir: target_project_dir
     )
 
     if defined?(Bento::VagrantFreedos::Config)
@@ -115,7 +127,7 @@ Vagrant.configure("2") do |config|
       qe.drive_interface = "ide"
       qe.firmware_format = nil
       qe.debug_port = serial_port
-      qe.ssh_port = (ENV["FREEDOS_QEMU_SSH_PORT"] || (50_000 + (serial_port % 10_000))).to_i
+      qe.ssh_port = qemu_ssh_port
       qe.ssh_auto_correct = true
       qe.extra_qemu_args = [
         "-vga", "std",

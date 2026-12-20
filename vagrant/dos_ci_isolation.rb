@@ -250,6 +250,26 @@ module DosOpenWatcomCI
     end
 
     #
+    # Computes the canonical 8-character lowercase SHA-256 hex digest of the
+    # resolved `realpath` of `project_dir` (or `ENV["CMAKE_PROJECT_DIR"]` / `Dir.pwd`).
+    #
+    # @param [String, nil] project_dir Project path (defaults to `ENV["CMAKE_PROJECT_DIR"]` or `Dir.pwd`).
+    # @return [String] 8-character lowercase SHA-256 hex digest.
+    #
+    def cwd_hash_for_project(project_dir = nil)
+      raw = if project_dir && !project_dir.to_s.strip.empty?
+              project_dir.to_s.strip
+            elsif ENV["CMAKE_PROJECT_DIR"] && !ENV["CMAKE_PROJECT_DIR"].strip.empty?
+              ENV["CMAKE_PROJECT_DIR"].strip
+            else
+              Dir.pwd
+            end
+      expanded  = File.expand_path(raw)
+      canonical = File.exist?(expanded) ? File.realpath(expanded) : expanded
+      Digest::SHA256.hexdigest(canonical)[0, 8]
+    end
+
+    #
     # Computes a deterministic, filesystem-safe `<name>_<8char_sha256>` slug unique
     # to the canonical `realpath` of `project_dir` so concurrent pre-commit hooks
     # across different repositories or git worktrees never collide.
@@ -258,6 +278,12 @@ module DosOpenWatcomCI
     # @return [String] Unique repository scope slug.
     #
     def repo_scope_slug(project_dir = nil)
+      explicit = ENV["C_CI_PROJECT_SLUG"].to_s.strip
+      if (project_dir.nil? || project_dir.to_s.strip.empty?) && !explicit.empty?
+        clean_exp = explicit.gsub(/[^A-Za-z0-9_]/, "_").gsub(/_+/, "_").sub(/\A_+/, "").sub(/_+\z/, "").downcase
+        return clean_exp unless clean_exp.empty?
+      end
+
       raw = if project_dir && !project_dir.to_s.strip.empty?
               project_dir.to_s.strip
             elsif ENV["CMAKE_PROJECT_DIR"] && !ENV["CMAKE_PROJECT_DIR"].strip.empty?
@@ -274,21 +300,96 @@ module DosOpenWatcomCI
     end
 
     #
-    # Resolves the Vagrant machine name for `base_vm_name`, appending a unique
-    # per-repository suffix when `DOS_VAGRANT_REPO_SLUG` or `DOS_VAGRANT_PER_REPO=1`
-    # is active while preserving default names for manual `vagrant up` usage.
+    # Computes a compact (<= 16 character) `<prefix>_<8char_hash>` identifier for
+    # Unix domain socket directories so paths remain well below macOS's 104-byte
+    # `UNIXSocket` `sun_path` limit while visibly identifying the owning project.
     #
-    # @param [String] base_vm_name Default VM name (`"msdos_40"`, `"msdos_20"`, `"msdos_125"`, `"freedos"`).
     # @param [String, nil] project_dir Optional project directory for per-repo scoping.
-    # @return [String] Effective Vagrant VM name.
+    # @return [String] Compact project prefix (at most 16 characters).
+    #
+    def short_repo_prefix(project_dir = nil)
+      slug = repo_scope_slug(project_dir)
+      slug.length > 16 ? "#{slug[0, 7]}_#{slug[-8, 8]}" : slug
+    end
+
+    #
+    # Determines whether per-repository Vagrant VM name, `.vagrant` state, and port
+    # isolation is active. Enabled by default unless `DOS_VAGRANT_PER_REPO=0` (or `false`).
+    #
+    # @return [Boolean] True when per-repository Vagrant isolation is active.
+    #
+    def per_repo_vagrant_isolation?
+      raw = ENV["DOS_VAGRANT_PER_REPO"].to_s.strip.downcase
+      !%w[0 false no off].include?(raw)
+    end
+
+    #
+    # Maps a DOS OS identifier (`freedos`, `msdos-4.0`, `msdos-1.25`, `msdos-2.0`)
+    # into a deterministic sub-slot offset `0..3` within a project's 8-port DOS block.
+    #
+    # @param [String, Symbol, nil] os_key DOS OS tag, version, or VM name.
+    # @return [Integer] Deterministic port offset in `0..3`.
+    #
+    def dos_os_port_offset(os_key)
+      key = os_key.to_s.strip.downcase
+      return 0 if key.include?("freedos") || key == "1.3"
+      return 2 if key.include?("1.25") || key.include?("125")
+      return 3 if key.include?("2.0") || key.end_with?("_20") || key.include?("_20_")
+      return 1 if key.include?("4.0") || key.end_with?("_40") || key.include?("_40_")
+
+      0
+    end
+
+    #
+    # Computes a deterministic per-project preferred TCP serial port in `40000..47995`
+    # derived from the project CWD SHA-256 hash and `os_key` sub-slot (falling back to
+    # `default_port` only when `DOS_VAGRANT_PER_REPO=0` disables per-repo isolation).
+    #
+    # @param [String, Symbol, nil] os_key DOS OS tag, version, or VM name.
+    # @param [String, nil] project_dir Optional project directory for per-repo scoping.
+    # @param [Integer] default_port Legacy shared fallback port when isolation is disabled.
+    # @return [Integer] Preferred TCP serial port for `(project_dir, os_key)`.
+    #
+    def preferred_project_serial_port(os_key = "4.0", project_dir: nil, default_port: 2324)
+      return default_port.to_i unless per_repo_vagrant_isolation?
+
+      slot = cwd_hash_for_project(project_dir).to_i(16) % 1000
+      40_000 + (slot * 8) + dos_os_port_offset(os_key)
+    end
+
+    #
+    # Computes a deterministic per-project preferred QEMU user-mode SSH forwarding
+    # port in `48000..55995` derived from the project CWD SHA-256 hash and `os_key`,
+    # eliminating `50_000 + (serial_port % 10_000)` modulo collisions across projects.
+    #
+    # @param [String, Symbol, nil] os_key DOS OS tag, version, or VM name.
+    # @param [String, nil] project_dir Optional project directory for per-repo scoping.
+    # @param [Integer] default_port Legacy shared fallback SSH port when isolation is disabled.
+    # @return [Integer] Preferred QEMU SSH forwarding port for `(project_dir, os_key)`.
+    #
+    def preferred_project_ssh_port(os_key = "4.0", project_dir: nil, default_port: 52_324)
+      return default_port.to_i unless per_repo_vagrant_isolation?
+
+      slot = cwd_hash_for_project(project_dir).to_i(16) % 1000
+      48_000 + (slot * 8) + dos_os_port_offset(os_key)
+    end
+
+    #
+    # Resolves the Vagrant machine name for `base_vm_name`, prefixing a unique
+    # per-repository `<project_slug>_` identifier by default (unless disabled via
+    # `DOS_VAGRANT_PER_REPO=0`).
+    #
+    # @param [String] base_vm_name Base VM name (`"msdos_40"`, `"msdos_20"`, `"msdos_125"`, `"freedos"`).
+    # @param [String, nil] project_dir Optional project directory for per-repo scoping.
+    # @return [String] Effective project-prefixed Vagrant VM name.
     #
     def resolve_vagrant_vm_name(base_vm_name, project_dir: nil)
       explicit_slug = ENV["DOS_VAGRANT_REPO_SLUG"].to_s.strip
       unless explicit_slug.empty?
-        clean = explicit_slug.gsub(/[^A-Za-z0-9_]/, "_").gsub(/_+/, "_").sub(/\A_+/, "").sub(/_+\z/, "")
-        return "#{base_vm_name}_#{clean}" unless clean.empty?
+        clean = explicit_slug.gsub(/[^A-Za-z0-9_]/, "_").gsub(/_+/, "_").sub(/\A_+/, "").sub(/_+\z/, "").downcase
+        return "#{clean}_#{base_vm_name}" unless clean.empty?
       end
-      return "#{base_vm_name}_#{repo_scope_slug(project_dir)}" if ENV["DOS_VAGRANT_PER_REPO"] == "1"
+      return "#{repo_scope_slug(project_dir)}_#{base_vm_name}" if per_repo_vagrant_isolation?
 
       base_vm_name
     end
@@ -296,7 +397,7 @@ module DosOpenWatcomCI
     #
     # Resolves the `.vagrant` state directory path (`VAGRANT_DOTFILE_PATH`) for a
     # Vagrant environment, isolating machine state, cloned boxes, locks, and ports
-    # per repository when `DOS_VAGRANT_PER_REPO=1` is enabled.
+    # per repository by default (unless `DOS_VAGRANT_PER_REPO=0` is set).
     #
     # @param [String] vagrant_dir Directory containing the `Vagrantfile`.
     # @param [String, nil] project_dir Optional project directory for per-repo scoping.
@@ -306,7 +407,7 @@ module DosOpenWatcomCI
       env_dot = ENV["VAGRANT_DOTFILE_PATH"].to_s.strip
       return File.expand_path(env_dot, vagrant_dir) unless env_dot.empty?
 
-      if ENV["DOS_VAGRANT_PER_REPO"] == "1"
+      if per_repo_vagrant_isolation?
         return File.join(Dir.tmpdir, "cci_vagrant_state", repo_scope_slug(project_dir), File.basename(vagrant_dir))
       end
 
@@ -416,7 +517,7 @@ module DosOpenWatcomCI
     end
 
     #
-    # Reaps any orphaned `cci_dos_vm_*` QEMU sessions and stale `cci_dos_port_*.lock`
+    # Reaps any orphaned `cci_*vm_*` QEMU sessions and stale `cci_dos_port_*.lock`
     # files under `root_dir` whose recorded `owner_pid` is no longer alive.
     #
     # @param [String, nil] root_dir Optional socket/session root override.
@@ -426,7 +527,7 @@ module DosOpenWatcomCI
       base = short_socket_root(root_dir)
       reaped = 0
 
-      Dir.glob(File.join(base, "cci_dos_vm_*", "session_meta.json")).each do |meta_path|
+      Dir.glob(File.join(base, "cci_*vm_*", "session_meta.json")).each do |meta_path|
         sdir = File.dirname(meta_path)
         meta = JSON.parse(File.read(meta_path))
         owner = meta["owner_pid"].to_i
@@ -1098,12 +1199,13 @@ module DosOpenWatcomCI
       overall_ok   = true
 
       run_single_os = lambda do |os_meta, idx|
-        tag      = os_meta[:tag]
-        flavor   = os_meta[:flavor]
-        ver      = os_meta[:version]
-        vdir     = File.join(cci_root, "vagrant", os_meta[:vdir])
-        buffered = use_parallel_vms
-        Tempfile.create(["cci_ctest_#{tag.tr('.', '_')}_", ".log"]) do |cap_tf|
+        tag        = os_meta[:tag]
+        flavor     = os_meta[:flavor]
+        ver        = os_meta[:version]
+        vdir       = File.join(cci_root, "vagrant", os_meta[:vdir])
+        short_pref = short_repo_prefix(projs.first)
+        buffered   = use_parallel_vms
+        Tempfile.create(["cci_ctest_#{short_pref}_#{tag.tr('.', '_')}_", ".log"]) do |cap_tf|
           cap_path = buffered ? cap_tf.path : nil
           cap_tf.close
           log_cb = if buffered
@@ -1114,20 +1216,21 @@ module DosOpenWatcomCI
 
           session       = nil
           serial_host   = "127.0.0.1"
-          serial_port   = os_meta[:port].to_i
+          serial_port   = preferred_project_serial_port(tag, project_dir: projs.first, default_port: os_meta[:port].to_i)
           serial_socket = nil
           upload_cache  = nil
           ver_str       = "#{flavor.to_s.upcase} #{ver}"
 
           begin
             if run_mode == "standalone"
-              vm_work = Dir.mktmpdir("cci_vm_#{tag.tr('.', '_')}_")
+              vm_work = Dir.mktmpdir("cci_vm_#{short_pref}_#{tag.tr('.', '_')}_")
               session = DosOpenWatcomCI.boot_headless_qemu_vm!(
                 work_dir: vm_work,
                 bento_dir: bento_dir,
                 dos_flavor: flavor,
                 dos_version: ver,
-                owner_pid: Process.pid
+                owner_pid: Process.pid,
+                project_dir: projs.first
               )
               serial_host   = session[:serial_host]
               serial_port   = session[:serial_port]
@@ -1139,7 +1242,11 @@ module DosOpenWatcomCI
               pfile    = File.join(dot_dir, "#{vm_name}_serial_port")
               serial_port = File.read(pfile).strip.to_i if File.file?(pfile) && File.read(pfile).strip.to_i.positive?
               unless endpoint_reachable?(serial_host, serial_port)
-                vag_env = { "VAGRANT_DOTFILE_PATH" => dot_dir, "MSDOS_VERSION" => ver }
+                vag_env = {
+                  "VAGRANT_DOTFILE_PATH" => dot_dir,
+                  "MSDOS_VERSION"        => ver,
+                  "CMAKE_PROJECT_DIR"    => projs.first
+                }
                 ok_up   = system(vag_env, "vagrant", "up", vm_name, chdir: vdir)
                 raise "vagrant up #{vm_name} failed in #{vdir}" unless ok_up
 

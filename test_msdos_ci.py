@@ -803,6 +803,7 @@ def test_100_percent_documentation_coverage() -> None:
         "replicate_gh_matrix.py",
         "precommit_matrix.py",
         "test_msdos_ci.py",
+        "test_precommit_isolation.py",
     ):
         violations.extend(_audit_python_doc_coverage(REPO_ROOT / py_name))
 
@@ -813,7 +814,12 @@ def test_100_percent_documentation_coverage() -> None:
     ):
         violations.extend(_audit_ruby_doc_coverage(REPO_ROOT / rb_rel))
 
-    for sh_name in ("run_dos_watcom_matrix.sh", "build_dos_watcom.sh"):
+    for sh_name in (
+        "run_dos_watcom_matrix.sh",
+        "build_dos_watcom.sh",
+        "build_msvc_wine.sh",
+        "build_msvc2005_wine.sh",
+    ):
         violations.extend(_audit_shell_doc_coverage(REPO_ROOT / sh_name))
 
     for cmd_name in (
@@ -822,6 +828,10 @@ def test_100_percent_documentation_coverage() -> None:
         "build_all.cmd",
         "build_all_serial.cmd",
         "duplicate_gh_actions.cmd",
+        "build_docker_ubuntu.cmd",
+        "build_docker_alpine.cmd",
+        "build_msvc2005_wine.cmd",
+        "build_msvc2026_wine.cmd",
     ):
         violations.extend(_audit_cmd_doc_coverage(REPO_ROOT / cmd_name))
 

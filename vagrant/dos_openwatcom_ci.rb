@@ -184,46 +184,135 @@ module DosOpenWatcomCI
 
   #
   # Finds an available TCP port starting from `preferred_port` without connecting
-  # to or disrupting active single-client QEMU Telnet serial servers.
+  # to or disrupting active single-client QEMU Telnet serial servers, using 8-port
+  # block strides so serial and SSH port blocks never collide modulo 10,000, and
+  # optionally reserving the chosen port via an atomic PID lockfile.
   #
   # @param [String] host Hostname or IP address to probe.
   # @param [Integer] preferred_port Preferred starting TCP port.
-  # @return [Integer] First unused TCP port candidate.
+  # @param [Boolean] reserve_lock Whether to write an exclusive PID lockfile for the chosen port.
+  # @param [String, nil] lock_dir Optional directory override for port lockfiles.
+  # @param [Integer, nil] owner_pid Optional PID recorded in the reservation lockfile.
+  # @return [Integer] First unused (and optionally reserved) TCP port candidate.
   #
-  def find_free_serial_port(host = "127.0.0.1", preferred_port: 2324)
-    [0, 10_000, 20_000, 30_000, 100, 200, 300].each do |offset|
-      cand = preferred_port + offset
-      next if cand <= 0 || cand > 65_535
+  def find_free_serial_port(
+    host = "127.0.0.1",
+    preferred_port: 2324,
+    reserve_lock: false,
+    lock_dir: nil,
+    owner_pid: nil
+  )
+    dir     = short_socket_root(lock_dir)
+    eff_pid = (owner_pid && owner_pid.to_i.positive?) ? owner_pid.to_i : Process.pid
 
-      return cand if port_available_to_bind?(host, cand) && !port_reserved_by_live_pid?(cand)
+    [0, 8, 16, 24, 104, 208, 416].each do |offset|
+      cand = preferred_port.to_i + offset
+      next if cand <= 0 || cand > 65_535
+      next unless port_available_to_bind?(host, cand) && !port_reserved_by_live_pid?(cand, lock_dir: dir)
+
+      return cand unless reserve_lock
+
+      FileUtils.mkdir_p(dir)
+      lpath = port_lock_path(cand, lock_dir: dir)
+      begin
+        File.open(lpath, File::WRONLY | File::CREAT | File::EXCL, 0o644) do |f|
+          f.write("#{eff_pid}\n")
+        end
+        return cand
+      rescue Errno::EEXIST
+        next
+      end
     end
-    reserve_ephemeral_tcp_port(host)
+
+    reserve_ephemeral_tcp_port(host, lock_dir: dir, owner_pid: eff_pid)
   end
 
   #
-  # Resolves a deterministic, conflict-free TCP serial port for a DOS VM,
-  # respecting per-repository `VAGRANT_DOTFILE_PATH` isolation and guarding port
-  # allocation under an exclusive advisory file lock.
+  # Resolves a deterministic, conflict-free per-project TCP serial port for a DOS VM,
+  # respecting per-repository `VAGRANT_DOTFILE_PATH` isolation, hashing `project_dir`
+  # into `40000..47995`, and guarding port allocation under an exclusive lockfile.
   #
   # @param [String] base_dir Vagrantfile directory.
   # @param [String] host Serial bind address.
-  # @param [Integer] default_port Default TCP serial port for this DOS flavor/version.
+  # @param [Integer] default_port Legacy fallback TCP serial port when per-repo isolation is off.
   # @param [String] env_var Optional environment variable name overriding the port.
   # @param [String] state_filename Filename inside `.vagrant/` storing the chosen port.
-  # @return [Integer] Resolved TCP port number.
+  # @param [String, Symbol, nil] os_key Optional DOS OS tag/version for deterministic port sub-slots.
+  # @param [String, nil] project_dir Optional project directory for per-repo scoping.
+  # @return [Integer] Resolved TCP serial port number.
   #
-  def resolve_serial_port(base_dir, host = "127.0.0.1", default_port: 2323, env_var: "FREEDOS_SERIAL_PORT", state_filename: "freedos_serial_port")
+  def resolve_serial_port(
+    base_dir,
+    host = "127.0.0.1",
+    default_port: 2323,
+    env_var: "FREEDOS_SERIAL_PORT",
+    state_filename: "freedos_serial_port",
+    os_key: nil,
+    project_dir: nil
+  )
     return ENV[env_var].to_i if ENV[env_var] && !ENV[env_var].strip.empty?
 
-    dot_dir   = resolve_vagrant_dotfile_path(base_dir)
+    dot_dir   = resolve_vagrant_dotfile_path(base_dir, project_dir: project_dir)
     port_file = File.join(dot_dir, state_filename)
+    pref_port = preferred_project_serial_port(
+      os_key || state_filename,
+      project_dir: project_dir,
+      default_port: default_port
+    )
+
     with_exclusive_file_lock("#{port_file}.lock", label: "Vagrant serial port (#{state_filename})") do
       if File.exist?(port_file)
         saved = File.read(port_file).strip.to_i
         return saved if saved.positive?
       end
 
-      chosen = find_free_serial_port(host, preferred_port: default_port)
+      chosen = find_free_serial_port(host, preferred_port: pref_port, reserve_lock: true)
+      FileUtils.mkdir_p(File.dirname(port_file))
+      File.write(port_file, chosen.to_s)
+      chosen
+    end
+  end
+
+  #
+  # Resolves a deterministic, conflict-free per-project QEMU user-mode SSH port in
+  # `48000..55995`, eliminating `50_000 + (serial_port % 10_000)` modulo collisions
+  # across concurrent repositories.
+  #
+  # @param [String] base_dir Vagrantfile directory.
+  # @param [String] host Bind address to probe.
+  # @param [Integer] default_port Legacy fallback SSH port when per-repo isolation is off.
+  # @param [String] env_var Optional environment variable name overriding the SSH port.
+  # @param [String] state_filename Filename inside `.vagrant/` storing the chosen SSH port.
+  # @param [String, Symbol, nil] os_key Optional DOS OS tag/version for deterministic port sub-slots.
+  # @param [String, nil] project_dir Optional project directory for per-repo scoping.
+  # @return [Integer] Resolved QEMU SSH TCP port number.
+  #
+  def resolve_qemu_ssh_port(
+    base_dir,
+    host = "127.0.0.1",
+    default_port: 52_323,
+    env_var: "FREEDOS_QEMU_SSH_PORT",
+    state_filename: "freedos_ssh_port",
+    os_key: nil,
+    project_dir: nil
+  )
+    return ENV[env_var].to_i if ENV[env_var] && !ENV[env_var].strip.empty?
+
+    dot_dir   = resolve_vagrant_dotfile_path(base_dir, project_dir: project_dir)
+    port_file = File.join(dot_dir, state_filename)
+    pref_port = preferred_project_ssh_port(
+      os_key || state_filename,
+      project_dir: project_dir,
+      default_port: default_port
+    )
+
+    with_exclusive_file_lock("#{port_file}.lock", label: "Vagrant QEMU SSH port (#{state_filename})") do
+      if File.exist?(port_file)
+        saved = File.read(port_file).strip.to_i
+        return saved if saved.positive?
+      end
+
+      chosen = find_free_serial_port(host, preferred_port: pref_port, reserve_lock: true)
       FileUtils.mkdir_p(File.dirname(port_file))
       File.write(port_file, chosen.to_s)
       chosen
@@ -1684,6 +1773,17 @@ REAL_WCL16 = #{real_wcl16.inspect}
   end
 
   #
+  # Returns the shared advisory lockfile path serializing cross-version Stage 1
+  # Bento MS-DOS source compilation and FreeDOS bootstrap `C:` disk preparation.
+  #
+  # @param [String] bento_root Path to the `bento` repository root.
+  # @return [String] Shared Stage 1 lockfile path under `builds/`.
+  #
+  def stage1_lock_path(bento_root)
+    File.join(bento_root, "builds", ".cci_bento_stage1.lock")
+  end
+
+  #
   # Compiles Microsoft MS-DOS 4.00 (`IO.SYS`, `MSDOS.SYS`, `COMMAND.COM`,
   # `MSBOOT.BIN`, `FDBOOT.BIN`) from `microsoft/MS-DOS` `v4.0/src` inside a
   # headless Stage 1 QEMU VM using `mtools` on Linux/Windows hosts.
@@ -1697,22 +1797,28 @@ REAL_WCL16 = #{real_wcl16.inspect}
     req_bins    = %w[IO.SYS MSDOS.SYS COMMAND.COM MSBOOT.BIN FDBOOT.BIN]
     return comp40_dir if req_bins.all? { |b| File.exist?(File.join(comp40_dir, b)) }
 
-    scripts_dir = File.join(bento_root, "packer_templates", "scripts", "msdos")
-    ok = system("sh", File.join(scripts_dir, "build_msdos_from_source.sh"), "2.0", File.join(builds_dir, "msdos_stage_2.0"), chdir: bento_root)
-    raise "Failed fetching upstream microsoft/MS-DOS sources" unless ok
+    with_exclusive_file_lock(stage1_lock_path(bento_root), label: "Bento Stage 1 MS-DOS 4.00 compilation") do
+      return comp40_dir if req_bins.all? { |b| File.exist?(File.join(comp40_dir, b)) }
 
-    host_c   = ensure_stage1_freedos_host_c_mtools!(bento_root)
-    upstream = File.join(builds_dir, "msdos_upstream", "v4.0", "src")
-    build_d  = File.join(builds_dir, "msdos4_build_d.raw")
-    log_path = File.join(builds_dir, "msdos4_stage1.log")
-    text_ext = %w[
-      .asm .inc .c .h .bat .mak .skl .msg .lnk .def
-      .cla .clb .clc .cld .cle .clf .cl1 .cl2 .cl3 .cl4 .cl5
-      .ctl .lbr .equ .ini
-    ]
+      scripts_dir = File.join(bento_root, "packer_templates", "scripts", "msdos")
+      ok = system("sh", File.join(scripts_dir, "build_msdos_from_source.sh"), "2.0", File.join(builds_dir, "msdos_stage_2.0"), chdir: bento_root)
+      raise "Failed fetching upstream microsoft/MS-DOS sources" unless ok
 
-    Dir.mktmpdir("msdos4-d-stage-") do |d_stage|
-      src_dst = File.join(d_stage, "SRC")
+      base_host_c = ensure_stage1_freedos_host_c_mtools!(bento_root)
+      host_c      = File.join(builds_dir, "msdos4_host_c_#{Process.pid}.img")
+      upstream    = File.join(builds_dir, "msdos_upstream", "v4.0", "src")
+      build_d     = File.join(builds_dir, "msdos4_build_d_#{Process.pid}.raw")
+      log_path    = File.join(builds_dir, "msdos4_stage1_#{Process.pid}.log")
+      FileUtils.cp(base_host_c, host_c)
+      text_ext = %w[
+        .asm .inc .c .h .bat .mak .skl .msg .lnk .def
+        .cla .clb .clc .cld .cle .clf .cl1 .cl2 .cl3 .cl4 .cl5
+        .ctl .lbr .equ .ini
+      ]
+
+      begin
+        Dir.mktmpdir("msdos4-d-stage-") do |d_stage|
+          src_dst = File.join(d_stage, "SRC")
       FileUtils.mkdir_p([src_dst, File.join(d_stage, "OUT40")])
 
       %w[MESSAGES BOOT BIOS DOS INC H LIB TOOLS CMD/COMMAND CMD/FDISK].each do |sub|
@@ -1844,17 +1950,20 @@ REAL_WCL16 = #{real_wcl16.inspect}
       label: "Stage 1 QEMU build of MS-DOS 4.00"
     )
 
-    FileUtils.mkdir_p(comp40_dir)
-    mtools_extract_subdir!(build_d, "OUT40", comp40_dir)
-    FileUtils.rm_f(build_d)
+      FileUtils.mkdir_p(comp40_dir)
+      mtools_extract_subdir!(build_d, "OUT40", comp40_dir)
 
-    missing = req_bins.reject { |b| File.exist?(File.join(comp40_dir, b)) }
-    unless missing.empty?
-      tail = File.exist?(log_path) ? File.binread(log_path).lines.last(40).join : "(no serial log output)"
-      raise "Missing compiled MS-DOS 4.00 binaries (#{missing.join(', ')}); see #{log_path}:\n#{tail}"
+      missing = req_bins.reject { |b| File.exist?(File.join(comp40_dir, b)) }
+      unless missing.empty?
+        tail = File.exist?(log_path) ? File.binread(log_path).lines.last(40).join : "(no serial log output)"
+        raise "Missing compiled MS-DOS 4.00 binaries (#{missing.join(', ')}); see #{log_path}:\n#{tail}"
+      end
+
+      comp40_dir
+      ensure
+        FileUtils.rm_f([host_c, build_d])
+      end
     end
-
-    comp40_dir
   end
 
   #
@@ -1871,32 +1980,38 @@ REAL_WCL16 = #{real_wcl16.inspect}
     req_bins    = %w[IO.SYS MSDOS.SYS COMMAND.COM VER.COM ECHO.COM]
     return comp125_dir if req_bins.all? { |b| File.exist?(File.join(comp125_dir, b)) }
 
-    FileUtils.mkdir_p(comp125_dir)
-    scripts_dir = File.join(bento_root, "packer_templates", "scripts", "msdos")
-    asm_dir     = File.join(scripts_dir, "asm")
-    {
-      "IO.SYS"   => "io_msdos125.asm",
-      "VER.COM"  => "ver_com.asm",
-      "ECHO.COM" => "echo_com.asm"
-    }.each do |out_name, asm_file|
-      out_path = File.join(comp125_dir, out_name)
-      next if File.exist?(out_path)
+    with_exclusive_file_lock(stage1_lock_path(bento_root), label: "Bento Stage 1 MS-DOS 1.25 compilation") do
+      return comp125_dir if req_bins.all? { |b| File.exist?(File.join(comp125_dir, b)) }
 
-      ok = system("nasm", "-f", "bin", File.join(asm_dir, asm_file), "-o", out_path)
-      raise "nasm failed assembling #{asm_file}" unless ok
-    end
+      FileUtils.mkdir_p(comp125_dir)
+      scripts_dir = File.join(bento_root, "packer_templates", "scripts", "msdos")
+      asm_dir     = File.join(scripts_dir, "asm")
+      {
+        "IO.SYS"   => "io_msdos125.asm",
+        "VER.COM"  => "ver_com.asm",
+        "ECHO.COM" => "echo_com.asm"
+      }.each do |out_name, asm_file|
+        out_path = File.join(comp125_dir, out_name)
+        next if File.exist?(out_path)
 
-    host_c     = ensure_stage1_freedos_host_c_mtools!(bento_root)
-    extract_rt = File.join(builds_dir, "msdos_upstream")
-    unless File.directory?(File.join(extract_rt, "v1.25", "source"))
-      ok = system("sh", File.join(scripts_dir, "build_msdos_from_source.sh"), "2.0", File.join(builds_dir, "msdos_stage_2.0"), chdir: bento_root)
-      raise "Failed fetching upstream microsoft/MS-DOS archive" unless ok
-    end
+        ok = system("nasm", "-f", "bin", File.join(asm_dir, asm_file), "-o", out_path)
+        raise "nasm failed assembling #{asm_file}" unless ok
+      end
 
-    build_d125 = File.join(builds_dir, "msdos125_build_d.raw")
-    log_path   = File.join(builds_dir, "msdos125_stage1.log")
+      base_host_c = ensure_stage1_freedos_host_c_mtools!(bento_root)
+      host_c      = File.join(builds_dir, "msdos125_host_c_#{Process.pid}.img")
+      FileUtils.cp(base_host_c, host_c)
+      extract_rt = File.join(builds_dir, "msdos_upstream")
+      unless File.directory?(File.join(extract_rt, "v1.25", "source"))
+        ok = system("sh", File.join(scripts_dir, "build_msdos_from_source.sh"), "2.0", File.join(builds_dir, "msdos_stage_2.0"), chdir: bento_root)
+        raise "Failed fetching upstream microsoft/MS-DOS archive" unless ok
+      end
 
-    Dir.mktmpdir("msdos125-d-stage-") do |d_stage|
+      build_d125 = File.join(builds_dir, "msdos125_build_d_#{Process.pid}.raw")
+      log_path   = File.join(builds_dir, "msdos125_stage1_#{Process.pid}.log")
+
+      begin
+        Dir.mktmpdir("msdos125-d-stage-") do |d_stage|
       tools_dst = File.join(d_stage, "TOOLS")
       v125_dst  = File.join(d_stage, "V125")
       FileUtils.mkdir_p([tools_dst, v125_dst])
@@ -1965,9 +2080,12 @@ REAL_WCL16 = #{real_wcl16.inspect}
       hdr_c = (b_cmd[8, 2].unpack1("v") * 16) + 0x100
       File.binwrite(File.join(comp125_dir, "COMMAND.COM"), b_cmd.byteslice(hdr_c..-1) || "".b)
     end
-    FileUtils.rm_f(build_d125)
 
     comp125_dir
+      ensure
+        FileUtils.rm_f([host_c, build_d125])
+      end
+    end
   end
 
   #
@@ -2166,6 +2284,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
   # @param [Integer, nil] serial_port Optional explicit TCP serial port (forces TCP mode when set).
   # @param [String, nil] serial_socket Optional explicit Unix domain socket path.
   # @param [Integer, nil] owner_pid Optional parent PID monitored by the orphan-reaping watchdog.
+  # @param [String, nil] project_dir Optional project directory used to prefix QEMU `-name` and socket paths.
   # @param [Boolean] attach_sync_disk Whether to format and attach a 16 MB `D:` raw disk.
   # @param [Integer] max_attempts Maximum startup/bind retry attempts on transient contention.
   # @param [Integer] timeout_sec Maximum seconds to wait for DOS boot readiness.
@@ -2180,6 +2299,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
     serial_port: nil,
     serial_socket: nil,
     owner_pid: nil,
+    project_dir: nil,
     attach_sync_disk: false,
     max_attempts: 3,
     timeout_sec: 45
@@ -2193,13 +2313,16 @@ REAL_WCL16 = #{real_wcl16.inspect}
     eff_owner  = (owner_pid || ENV["DOS_SESSION_OWNER_PID"] || Process.pid).to_i
     attempts   = [max_attempts.to_i, 1].max
     tag        = dos_flavor == :msdos ? "msdos_#{dos_version.to_s.tr('.', '_')}" : "freedos"
+    proj_slug  = repo_scope_slug(project_dir)
+    short_pref = short_repo_prefix(project_dir)
+    vm_title   = "cci_#{proj_slug}_#{tag}"
 
     FileUtils.mkdir_p(work_dir)
     last_err = nil
 
     attempts.times do |try_idx|
       use_unix      = !serial_port && (serial_socket || unix_socket_supported?)
-      socket_dir    = Dir.mktmpdir("cci_dos_vm_", short_socket_root)
+      socket_dir    = Dir.mktmpdir("cci_vm_#{short_pref}_", short_socket_root)
       reserved_port = nil
       eff_port      = 0
       eff_sock      = nil
@@ -2242,6 +2365,7 @@ REAL_WCL16 = #{real_wcl16.inspect}
 
         qemu_args = [
           qemu_bin,
+          "-name", vm_title,
           "-machine", "pc,accel=#{accel}",
           "-m", "64M",
           "-smp", "1",

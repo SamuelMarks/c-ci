@@ -76,10 +76,12 @@ selected_ver = "4.0" if selected_ver == "4.00"
 Vagrant.configure("2") do |config|
   config.ssh.insert_key = false
 
+  target_project_dir = ENV["CMAKE_PROJECT_DIR"]
+
   MSDOS_TARGETS.each do |base_vm_name, meta|
     ver = meta[:version]
     is_primary = (ver == selected_ver)
-    vm_name = DosOpenWatcomCI.resolve_vagrant_vm_name(base_vm_name)
+    vm_name = DosOpenWatcomCI.resolve_vagrant_vm_name(base_vm_name, project_dir: target_project_dir)
 
     config.vm.define vm_name, primary: is_primary, autostart: is_primary do |t|
       t.vm.box = ENV["MSDOS_BOX"] || meta[:box]
@@ -94,7 +96,18 @@ Vagrant.configure("2") do |config|
         serial_host,
         default_port: meta[:default_port],
         env_var: "MSDOS_SERIAL_PORT",
-        state_filename: "#{vm_name}_serial_port"
+        state_filename: "#{vm_name}_serial_port",
+        os_key: ver,
+        project_dir: target_project_dir
+      )
+      qemu_ssh_port = DosOpenWatcomCI.resolve_qemu_ssh_port(
+        __dir__,
+        serial_host,
+        default_port: 50_000 + meta[:default_port],
+        env_var: "MSDOS_QEMU_SSH_PORT",
+        state_filename: "#{vm_name}_ssh_port",
+        os_key: ver,
+        project_dir: target_project_dir
       )
 
       if defined?(Bento::VagrantMsdos::Config)
@@ -129,7 +142,7 @@ Vagrant.configure("2") do |config|
         qe.drive_interface = "ide"
         qe.firmware_format = nil
         qe.debug_port = serial_port
-        qe.ssh_port = (ENV["MSDOS_QEMU_SSH_PORT"] || (50_000 + (serial_port % 10_000))).to_i
+        qe.ssh_port = qemu_ssh_port
         qe.ssh_auto_correct = true
         qe.extra_qemu_args = [
           "-vga", "std",

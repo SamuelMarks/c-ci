@@ -1,72 +1,346 @@
 #!/bin/sh
+#
+# @file build_msvc2005_wine.sh
+# @brief Builds and tests CMake C projects with MSVC 2005 under an isolated per-project Wine prefix.
+# @description
+#   Resolves a deterministic `<project_name>_<8char_sha256>` slug from `realpath "$PWD"`,
+#   provisions an isolated Copy-on-Write `WINEPREFIX` under
+#   `${XDG_CACHE_HOME:-$HOME/.cache}/c-ci/wine/<slug>` so concurrent builds across
+#   dozens of repositories never kill one another's `wineserver`, resolves
+#   `vcvarsalls_wine.cmd` relative to `c-ci`, and runs Ninja + CTest.
+
 set -e
 
+SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 SRC_DIR="$PWD"
-BUILD_TYPE="Debug"
+BUILD_TYPE="${BUILD_TYPE:-Debug}"
 
-# MSVC 2005 path
-if [ "$(uname)" = "Darwin" ]; then
-    export MSVC_2005_PATH="${MSVC_2005_PATH:-/media/samuel/OS1/Program Files (x86)/Microsoft Visual Studio 8}" # Adjust for macOS if needed
-    DRIVE_PREFIX="Z:"
-    REPO_DRIVE_PREFIX="Z:${SRC_DIR}"
-    # Replace slashes for windows path for the script
-    WIN_REPO_PATH=$(echo "$SRC_DIR" | sed 's/\//\\\\/g')
-    WIN_VARS_PATH="Z:${WIN_REPO_PATH}\\\\vcvarsalls_wine.cmd"
-else
-    export MSVC_2005_PATH="${MSVC_2005_PATH:-/media/samuel/OS1/Program Files (x86)/Microsoft Visual Studio 8}"
-    WIN_VARS_PATH="Z:\\home\\samuel\\repos\\c-ci\\vcvarsalls_wine.cmd"
+#
+# @function resolve_canonical_dir
+# @description Resolves the physical canonical path of a directory (expanding symlinks).
+# @param $1 Directory path to canonicalize.
+# @return 0 and prints the resolved absolute path on stdout.
+#
+resolve_canonical_dir() {
+  _target="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; print(os.path.realpath(os.path.abspath(sys.argv[1])))' "$_target"
+    return 0
+  fi
+  (CDPATH='' cd -P -- "$_target" && pwd)
+}
+
+#
+# @function sha256_prefix8
+# @description Computes the first 8 lowercase hex characters of the SHA-256 digest of `$1` (without trailing newline).
+# @param $1 Input string to hash.
+# @return 0 and prints the 8-character hex digest on stdout.
+#
+sha256_prefix8() {
+  _input="$1"
+  if command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$_input" | shasum -a 256 | awk '{print substr($1, 1, 8)}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$_input" | sha256sum | awk '{print substr($1, 1, 8)}'
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest()[:8])' "$_input"
+  else
+    printf '%s' "$_input" | openssl dgst -sha256 | awk '{print substr($NF, 1, 8)}'
+  fi
+}
+
+#
+# @function sanitize_slug
+# @description Normalizes an identifier to lowercase `[a-z0-9_]` matching Python and Ruby `repo_scope_slug`.
+# @param $1 Raw identifier string.
+# @param $2 Fallback value if sanitized result is empty (default `repo`).
+# @return 0 and prints the sanitized identifier on stdout.
+#
+sanitize_slug() {
+  _raw="$1"
+  _fb="${2:-repo}"
+  _clean="$(printf '%s' "$_raw" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_]/_/g; s/_+/_/g; s/^_+//; s/_+$//')"
+  if [ -n "$_clean" ]; then
+    printf '%s\n' "$_clean"
+  else
+    printf '%s\n' "$_fb"
+  fi
+}
+
+#
+# @function init_project_isolation
+# @description Populates `C_CI_PROJECT_NAME`, `C_CI_CWD_HASH`, `C_CI_PROJECT_SLUG`, `C_CI_PORT_BASE`, and isolated `WINEPREFIX`.
+# @param $1 Project source directory path.
+# @return 0 after exporting per-project environment variables.
+#
+init_project_isolation() {
+  _proj_dir="$1"
+  _canon="$(resolve_canonical_dir "$_proj_dir")"
+  _base_name="$(sanitize_slug "$(basename "$_canon")" "repo")"
+  _short_base="$(printf '%s' "$_base_name" | cut -c1-24)"
+  _hash8="$(sha256_prefix8 "$_canon")"
+
+  if [ -n "${C_CI_PROJECT_SLUG:-}" ]; then
+    _override_slug="$(sanitize_slug "$C_CI_PROJECT_SLUG" "")"
+  else
+    _override_slug=""
+  fi
+
+  export C_CI_PROJECT_NAME="$_base_name"
+  export C_CI_CWD_HASH="$_hash8"
+  if [ -n "$_override_slug" ]; then
+    export C_CI_PROJECT_SLUG="$_override_slug"
+  else
+    export C_CI_PROJECT_SLUG="${_short_base}_${_hash8}"
+  fi
+
+  if [ -z "${C_CI_PORT_BASE:-}" ]; then
+    _hash_dec="$(printf '%d' "0x${_hash8}")"
+    _slot=$((_hash_dec % 1000))
+    C_CI_PORT_BASE=$((20000 + (_slot * 20)))
+  fi
+  export C_CI_PORT_BASE
+  export C_CI_TEST_PORT="${C_CI_TEST_PORT:-$C_CI_PORT_BASE}"
+  export PORT_BASE="${PORT_BASE:-$C_CI_PORT_BASE}"
+
+  _legacy_wp="${HOME}/.wine_cdd_c"
+  _shared_wp=0
+  case "${C_CI_SHARED_WINEPREFIX:-0}" in
+    1|true|TRUE|yes|YES|on|ON) _shared_wp=1 ;;
+  esac
+
+  if [ "$_shared_wp" -eq 1 ]; then
+    export WINEPREFIX="${WINEPREFIX:-$_legacy_wp}"
+    ISOLATED_WINEPREFIX=0
+  elif [ -n "${WINEPREFIX:-}" ] && [ "$WINEPREFIX" != "$_legacy_wp" ]; then
+    export WINEPREFIX
+    ISOLATED_WINEPREFIX=1
+  else
+    _wine_root="${C_CI_WINEPREFIX_ROOT:-${XDG_CACHE_HOME:-${HOME}/.cache}/c-ci/wine}"
+    export WINEPREFIX="${_wine_root}/${C_CI_PROJECT_SLUG}"
+    ISOLATED_WINEPREFIX=1
+  fi
+}
+
+#
+# @function cow_copy_entry
+# @description Copies `$1` to `$2` preserving symlinks without dereferencing, using APFS `cp -cRP` or Linux `--reflink=auto` when supported.
+# @param $1 Source file or directory path.
+# @param $2 Destination path.
+# @return 0 on successful copy.
+#
+cow_copy_entry() {
+  _src="$1"
+  _dst="$2"
+  if cp -cRP "$_src" "$_dst" 2>/dev/null; then
+    return 0
+  fi
+  if cp -a --reflink=auto "$_src" "$_dst" 2>/dev/null; then
+    return 0
+  fi
+  cp -RP "$_src" "$_dst"
+}
+
+#
+# @function clone_wine_seed_dir
+# @description Clones `drive_c` and registry hives from a seed prefix into a staging directory with clean `dosdevices` links.
+# @param $1 Source seed Wine prefix containing `drive_c` and `system.reg`.
+# @param $2 Destination staging Wine prefix directory.
+# @return 0 after staging the cloned Wine prefix.
+#
+clone_wine_seed_dir() {
+  _seed="$1"
+  _stage="$2"
+  mkdir -p "$_stage"
+  cow_copy_entry "${_seed}/drive_c" "${_stage}/drive_c"
+  for _reg in system.reg user.reg userdef.reg .update-timestamp; do
+    if [ -f "${_seed}/${_reg}" ]; then
+      cow_copy_entry "${_seed}/${_reg}" "${_stage}/${_reg}"
+    fi
+  done
+  mkdir -p "${_stage}/dosdevices"
+  ln -sf ../drive_c "${_stage}/dosdevices/c:"
+  ln -sf / "${_stage}/dosdevices/z:"
+}
+
+#
+# @function ensure_project_wineprefix
+# @description Ensures the project's `WINEPREFIX` is initialized (via CoW clone or `wineboot`) and non-GUI crash settings are applied.
+# @param None
+# @return 0 when `WINEPREFIX` is ready.
+#
+ensure_project_wineprefix() {
+  if [ -f "${WINEPREFIX}/.cci_wine_ready" ] && [ -f "${WINEPREFIX}/system.reg" ]; then
+    if command -v wineserver >/dev/null 2>&1; then
+      wineserver -p >/dev/null 2>&1 || true
+    fi
+    return 0
+  fi
+
+  _wp_parent="$(dirname "$WINEPREFIX")"
+  mkdir -p "$_wp_parent"
+
+  _seed_cand="${C_CI_WINEPREFIX_TEMPLATE:-}"
+  if [ -z "$_seed_cand" ] && [ -f "${_wp_parent}/_template/system.reg" ] && [ -d "${_wp_parent}/_template/drive_c" ]; then
+    _seed_cand="${_wp_parent}/_template"
+  fi
+  if [ -z "$_seed_cand" ] && [ -f "${HOME}/.wine_cdd_c/system.reg" ] && [ -d "${HOME}/.wine_cdd_c/drive_c" ]; then
+    _seed_cand="${HOME}/.wine_cdd_c"
+  fi
+
+  if [ ! -f "${WINEPREFIX}/system.reg" ] && [ -n "$_seed_cand" ] && [ "$_seed_cand" != "$WINEPREFIX" ]; then
+    _stage_wp="${WINEPREFIX}.tmp.$$"
+    rm -rf "$_stage_wp"
+    clone_wine_seed_dir "$_seed_cand" "$_stage_wp"
+    if [ ! -e "$WINEPREFIX" ]; then
+      mv "$_stage_wp" "$WINEPREFIX" 2>/dev/null || rm -rf "$_stage_wp"
+    else
+      rm -rf "$_stage_wp"
+    fi
+  fi
+
+  mkdir -p "$WINEPREFIX"
+  if command -v wineserver >/dev/null 2>&1; then
+    wineserver -p >/dev/null 2>&1 || true
+    if [ ! -f "${WINEPREFIX}/system.reg" ]; then
+      wine wineboot -u || true
+    fi
+    wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f >/dev/null 2>&1 || true
+    wine reg add "HKCU\\Software\\Wine\\WineDbg" /v DontShowGui /t REG_DWORD /d 1 /f >/dev/null 2>&1 || true
+    : > "${WINEPREFIX}/.cci_wine_ready"
+  else
+    echo "Warning: wineserver not found. Skipping wine initialization."
+  fi
+}
+
+#
+# @function cleanup_project_wineserver
+# @description Shuts down the project-scoped `wineserver` on exit without touching any other project's Wine prefix.
+# @param None
+# @return 0 after cleanup.
+#
+cleanup_project_wineserver() {
+  if [ "${ISOLATED_WINEPREFIX:-0}" -eq 1 ] && [ "${C_CI_KEEP_WINESERVER:-0}" != "1" ]; then
+    if command -v wineserver >/dev/null 2>&1; then
+      wineserver -k >/dev/null 2>&1 || true
+    fi
+  fi
+}
+
+#
+# @function configure_msvc2005_wine
+# @description Invokes `cmake -G Ninja` with the generated MSVC 2005 Wine toolchain and sibling `FETCHCONTENT_SOURCE_DIR_*` overrides.
+# @param $1 Build directory path containing `msvc2005_toolchain.cmake`.
+# @param $@ Extra user CMake arguments forwarded from the CLI.
+# @return 0 on successful CMake configuration.
+#
+configure_msvc2005_wine() {
+  _bdir="$1"
+  shift
+
+  set -- \
+    -S "$SRC_DIR" \
+    -B "$_bdir" \
+    "-DCMAKE_TOOLCHAIN_FILE=${_bdir}/msvc2005_toolchain.cmake" \
+    -G Ninja \
+    "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}" \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
+    -DBUILD_TESTING=ON \
+    -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug \
+    "$@"
+
+  [ -d "../parson" ] && set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_PARSON=${SRC_DIR}/../parson"
+  if [ -d "../c-abstract-http" ]; then
+    set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_C-ABSTRACT-HTTP=${SRC_DIR}/../c-abstract-http" \
+                "-DFETCHCONTENT_SOURCE_DIR_C_ABSTRACT_HTTP=${SRC_DIR}/../c-abstract-http"
+  fi
+  [ -d "../c89stringutils" ] && set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_C89STRINGUTILS=${SRC_DIR}/../c89stringutils"
+  if [ -d "../cdd-c" ]; then
+    set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_CDD-C=${SRC_DIR}/../cdd-c" \
+                "-DFETCHCONTENT_SOURCE_DIR_CDD_C=${SRC_DIR}/../cdd-c"
+  fi
+  if [ -d "../c-str-span" ]; then
+    set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_C-STR-SPAN=${SRC_DIR}/../c-str-span" \
+                "-DFETCHCONTENT_SOURCE_DIR_C_STR_SPAN=${SRC_DIR}/../c-str-span"
+  fi
+  if [ -d "../c-orm" ]; then
+    set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_C-ORM=${SRC_DIR}/../c-orm" \
+                "-DFETCHCONTENT_SOURCE_DIR_C_ORM=${SRC_DIR}/../c-orm"
+  fi
+  if [ -d "../c-fs" ]; then
+    set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_CFS=${SRC_DIR}/../c-fs" \
+                "-DFETCHCONTENT_SOURCE_DIR_C_FS=${SRC_DIR}/../c-fs"
+  fi
+
+  cmake "$@"
+}
+
+init_project_isolation "$SRC_DIR"
+
+if [ "${1:-}" = "--print-isolation" ]; then
+  if [ "${2:-}" = "--bootstrap-wine" ]; then
+    ensure_project_wineprefix
+  fi
+  printf 'C_CI_PROJECT_NAME=%s\n' "$C_CI_PROJECT_NAME"
+  printf 'C_CI_CWD_HASH=%s\n' "$C_CI_CWD_HASH"
+  printf 'C_CI_PROJECT_SLUG=%s\n' "$C_CI_PROJECT_SLUG"
+  printf 'C_CI_PORT_BASE=%s\n' "$C_CI_PORT_BASE"
+  printf 'WINEPREFIX=%s\n' "$WINEPREFIX"
+  exit 0
 fi
+
+export MSVC_2005_PATH="${MSVC_2005_PATH:-/media/samuel/OS1/Program Files (x86)/Microsoft Visual Studio 8}"
+if [ -f "${SRC_DIR}/vcvarsalls_wine.cmd" ]; then
+  _vars_posix="${SRC_DIR}/vcvarsalls_wine.cmd"
+else
+  _vars_posix="${SCRIPT_DIR}/vcvarsalls_wine.cmd"
+fi
+WIN_VARS_PATH="Z:$(printf '%s' "$_vars_posix" | sed 's/\//\\/g')"
 
 if [ ! -d "$MSVC_2005_PATH" ]; then
-    echo "Warning: MSVC 2005 not found at $MSVC_2005_PATH."
-    echo "You can set the MSVC_2005_PATH environment variable to override this."
-    exit 1
+  echo "Warning: MSVC 2005 not found at $MSVC_2005_PATH."
+  echo "You can set the MSVC_2005_PATH environment variable to override this."
+  exit 1
 fi
 
-echo "Starting wineserver..."
-if command -v wineserver >/dev/null 2>&1; then
-    wineserver -k || true
-    wineserver -p
-    wine wineboot || true
-else
-    echo "Warning: wineserver not found. Skipping wine initialization."
-fi
+export WINEDEBUG=-all
+export WINEDLLOVERRIDES="mscoree,mshtml=;winemac.drv=d;x11drv=d;explorer.exe=d;rpcss.exe=d;plugplay.exe=d"
+export WINE_AUTO_INSTALL=0
 
-FETCH_ARGS=""
-if [ -d "../parson" ]; then FETCH_ARGS="$FETCH_ARGS -DFETCHCONTENT_SOURCE_DIR_PARSON=\"${SRC_DIR}/../parson\""; fi
-if [ -d "../c-abstract-http" ]; then FETCH_ARGS="$FETCH_ARGS -DFETCHCONTENT_SOURCE_DIR_C-ABSTRACT-HTTP=\"${SRC_DIR}/../c-abstract-http\" -DFETCHCONTENT_SOURCE_DIR_C_ABSTRACT_HTTP=\"${SRC_DIR}/../c-abstract-http\""; fi
-if [ -d "../c89stringutils" ]; then FETCH_ARGS="$FETCH_ARGS -DFETCHCONTENT_SOURCE_DIR_C89STRINGUTILS=\"${SRC_DIR}/../c89stringutils\""; fi
-if [ -d "../cdd-c" ]; then FETCH_ARGS="$FETCH_ARGS -DFETCHCONTENT_SOURCE_DIR_CDD-C=\"${SRC_DIR}/../cdd-c\" -DFETCHCONTENT_SOURCE_DIR_CDD_C=\"${SRC_DIR}/../cdd-c\""; fi
-if [ -d "../c-str-span" ]; then FETCH_ARGS="$FETCH_ARGS -DFETCHCONTENT_SOURCE_DIR_C-STR-SPAN=\"${SRC_DIR}/../c-str-span\" -DFETCHCONTENT_SOURCE_DIR_C_STR_SPAN=\"${SRC_DIR}/../c-str-span\""; fi
-if [ -d "../c-orm" ]; then FETCH_ARGS="$FETCH_ARGS -DFETCHCONTENT_SOURCE_DIR_C-ORM=\"${SRC_DIR}/../c-orm\" -DFETCHCONTENT_SOURCE_DIR_C_ORM=\"${SRC_DIR}/../c-orm\""; fi
-if [ -d "../c-fs" ]; then FETCH_ARGS="$FETCH_ARGS -DFETCHCONTENT_SOURCE_DIR_CFS=\"${SRC_DIR}/../c-fs\" -DFETCHCONTENT_SOURCE_DIR_C_FS=\"${SRC_DIR}/../c-fs\""; fi
+trap 'cleanup_project_wineserver' EXIT INT TERM HUP
+echo "Preparing isolated Wine prefix (${C_CI_PROJECT_SLUG}) at ${WINEPREFIX}..."
+ensure_project_wineprefix
 
 echo "======================================================================"
-echo "MSVC 2005 Wine | Static Lib (MTd) | LTO OFF | Multi-thread | RTCs"
+echo "MSVC 2005 Wine (${C_CI_PROJECT_SLUG}) | Static Lib (MTd) | LTO OFF | Multi-thread | RTCs"
 echo "======================================================================"
 BUILD_DIR="${SRC_DIR}/build_msvc2005_wine_static"
-mkdir -p "$BUILD_DIR"
+if [ -L "$BUILD_DIR" ] && [ ! -d "$BUILD_DIR" ]; then
+  mkdir -p "$(readlink "$BUILD_DIR")"
+else
+  mkdir -p "$BUILD_DIR"
+fi
 
-# Create a sh wrapper for cl.exe to pass via wine
-cat << WRAPPER > "${BUILD_DIR}/cl_wrapper.sh"
+cat <<WRAPPER > "${BUILD_DIR}/cl_wrapper.sh"
 #!/bin/sh
-wine cmd /c "call ${WIN_VARS_PATH} && cl.exe \$@"
+wine cmd /c "call \"${WIN_VARS_PATH}\" && cl.exe \$@"
 WRAPPER
 chmod +x "${BUILD_DIR}/cl_wrapper.sh"
 
-cat << WRAPPER > "${BUILD_DIR}/link_wrapper.sh"
+cat <<WRAPPER > "${BUILD_DIR}/link_wrapper.sh"
 #!/bin/sh
-wine cmd /c "call ${WIN_VARS_PATH} && link.exe \$@"
+wine cmd /c "call \"${WIN_VARS_PATH}\" && link.exe \$@"
 WRAPPER
 chmod +x "${BUILD_DIR}/link_wrapper.sh"
 
-cat << WRAPPER > "${BUILD_DIR}/lib_wrapper.sh"
+cat <<WRAPPER > "${BUILD_DIR}/lib_wrapper.sh"
 #!/bin/sh
-wine cmd /c "call ${WIN_VARS_PATH} && lib.exe \$@"
+wine cmd /c "call \"${WIN_VARS_PATH}\" && lib.exe \$@"
 WRAPPER
 chmod +x "${BUILD_DIR}/lib_wrapper.sh"
 
-cat << 'TOOLCHAIN' > "${BUILD_DIR}/msvc2005_toolchain.cmake"
+cat <<'TOOLCHAIN' > "${BUILD_DIR}/msvc2005_toolchain.cmake"
 set(CMAKE_SYSTEM_NAME Windows)
 set(CMAKE_CROSSCOMPILING_EMULATOR "wine")
 set(CMAKE_C_COMPILER "${CMAKE_BINARY_DIR}/cl_wrapper.sh")
@@ -75,25 +349,22 @@ set(CMAKE_LINKER "${CMAKE_BINARY_DIR}/link_wrapper.sh")
 set(CMAKE_AR "${CMAKE_BINARY_DIR}/lib_wrapper.sh")
 TOOLCHAIN
 
-eval cmake -S "\"${SRC_DIR}\"" -B "\"${BUILD_DIR}\"" -DCMAKE_TOOLCHAIN_FILE="\"${BUILD_DIR}/msvc2005_toolchain.cmake\"" -G Ninja -DCMAKE_BUILD_TYPE="\"${BUILD_TYPE}\"" \
-  -DBUILD_SHARED_LIBS=OFF \
-  -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF \
-  -DBUILD_TESTING=ON \
-  -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDebug $FETCH_ARGS "$@"
+configure_msvc2005_wine "$BUILD_DIR" "$@"
+cmake --build "$BUILD_DIR" --config "$BUILD_TYPE"
 
-cmake --build "${BUILD_DIR}" --config "${BUILD_TYPE}"
-
-cd "${BUILD_DIR}"
 EXTRA_WINEPATH=""
-if [ -d "_deps" ]; then
-    for dep in _deps/*-build; do
-        if [ -d "$dep" ]; then
-            EXTRA_WINEPATH="${EXTRA_WINEPATH};${BUILD_DIR}/${dep}"
-        fi
-    done
+if [ -d "${BUILD_DIR}/_deps" ]; then
+  for _dep in "${BUILD_DIR}"/_deps/*-build; do
+    if [ -d "$_dep" ]; then
+      EXTRA_WINEPATH="${EXTRA_WINEPATH};${_dep}"
+    fi
+  done
 fi
-export WINEPATH="${BUILD_DIR}${EXTRA_WINEPATH};Z:${MSVC_2005_PATH}/VC/bin;Z:${MSVC_2005_PATH}/Common7/IDE"
-ctest -C "${BUILD_TYPE}" --output-on-failure
-cd "${SRC_DIR}"
 
-echo "MSVC 2005 Wine variation completed successfully."
+(
+  cd "$BUILD_DIR" || exit 1
+  export WINEPATH="${BUILD_DIR}${EXTRA_WINEPATH};Z:${MSVC_2005_PATH}/VC/bin;Z:${MSVC_2005_PATH}/Common7/IDE"
+  ctest -C "$BUILD_TYPE" --output-on-failure
+)
+
+echo "MSVC 2005 Wine variation completed successfully for ${C_CI_PROJECT_SLUG}."

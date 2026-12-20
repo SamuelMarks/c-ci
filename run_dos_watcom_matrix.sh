@@ -13,9 +13,10 @@
 #     - Microsoft MS-DOS 1.25 (`bento/msdos-1.25`, `I86` 16-bit Real Mode & `I386` 32-bit Protected Mode via patched `DOS32A.EXE`)
 #     - FreeDOS 1.3 (`bento/freedos`, `I86` 16-bit Real Mode & `I386` 32-bit Protected Mode via `DOS32A.EXE`)
 #
-#   Supports both Vagrant orchestration mode (`--mode vagrant`, with optional
-#   per-repo VM isolation via `DOS_VAGRANT_PER_REPO=1`) and Vagrant-free headless
-#   QEMU mode (`--mode standalone`, running OS VMs in parallel by default).
+#   Supports both Vagrant orchestration mode (`--mode vagrant`, with automatic
+#   per-repo VM, `.vagrant`, and port isolation by default; set `DOS_VAGRANT_PER_REPO=0`
+#   to share global VMs) and Vagrant-free headless QEMU mode (`--mode standalone`,
+#   running OS VMs in parallel by default).
 
 set -e
 
@@ -57,7 +58,7 @@ Environment Variables:
   DOS_MATRIX_ARCH      Same as --arch
   DOS_MATRIX_MODE      Same as --mode
   DOS_PARALLEL_VMS     Set to 0 to disable parallel VM execution in standalone mode
-  DOS_VAGRANT_PER_REPO Set to 1 to isolate Vagrant state and VM names per repository
+  DOS_VAGRANT_PER_REPO Per-repo Vagrant VM/state/port isolation (default: 1; set 0 to disable)
   BENTO_DIR            Same as --bento-dir
 EOF
 }
@@ -211,8 +212,9 @@ resolve_project_dir() {
   return 1
 }
 
-SUMMARY_FILE="$(mktemp "${TMPDIR:-/tmp}/dos_matrix_summary.XXXXXX")"
-SESSION_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dos_matrix_vms.XXXXXX")"
+MATRIX_SLUG="$("$RUBY_BIN" -r"${SCRIPT_DIR}/vagrant/dos_openwatcom_ci" -e 'puts DosOpenWatcomCI.repo_scope_slug(ENV["CMAKE_PROJECT_DIR"] || Dir.pwd)' 2>/dev/null || printf 'repo')"
+SUMMARY_FILE="$(mktemp "${TMPDIR:-/tmp}/dos_matrix_${MATRIX_SLUG}_summary.XXXXXX")"
+SESSION_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dos_matrix_${MATRIX_SLUG}_vms.XXXXXX")"
 _CLEANED_UP=0
 
 #
