@@ -113,13 +113,8 @@ jobs:
       # msdos_archs: 'I86,I386'          # 16-bit Real Mode (I86) & 32-bit Protected Mode (I386)
       # msdos_cmake_configure_flags: ''  # Extra CMake flags applied only to MS-DOS builds
 
-      # Optional: Inject arbitrary environment variables into the job via JSON
-      env_vars: ${{ toJson(env) }}
-
-    env:
-      # These will be automatically converted to JSON and injected via env_vars
-      GIT_CONFIG_PARAMETERS: "'init.defaultBranch=main'"
-      MY_CUSTOM_VAR: "Hello World"
+      # Optional: Inject arbitrary environment variables into the job via JSON string
+      env_vars: '{"GIT_CONFIG_PARAMETERS": "''init.defaultBranch=main''", "MY_CUSTOM_VAR": "Hello World"}'
 ```
 
 ### Opt-In MS-DOS Workflow Inputs (`c-cmake-ci.yml`)

@@ -1086,16 +1086,20 @@ module DosOpenWatcomCI
         machine.communicate.send(:close_socket)
       end
 
+      eff_sock = (serial_socket && !serial_socket.to_s.strip.empty?) ? serial_socket.to_s.strip : nil
+      port_str = serial_port.to_i.positive? ? serial_port.to_s : nil
       ctest_env = compiled[:env_vars].merge(
         "DOS_FLAVOR"            => dos_flavor.to_s,
         "DOS_VERSION"           => dos_version.to_s,
         "DOS_SERIAL_HOST"       => serial_host,
-        "DOS_SERIAL_PORT"       => serial_port.to_s,
+        "DOS_SERIAL_PORT"       => port_str,
         "FREEDOS_SERIAL_HOST"   => serial_host,
-        "FREEDOS_SERIAL_PORT"   => serial_port.to_s,
+        "FREEDOS_SERIAL_PORT"   => port_str,
         "MSDOS_SERIAL_HOST"     => serial_host,
-        "MSDOS_SERIAL_PORT"     => serial_port.to_s,
-        "DOS_SERIAL_SOCKET"     => (serial_socket && !serial_socket.to_s.strip.empty?) ? serial_socket.to_s.strip : nil,
+        "MSDOS_SERIAL_PORT"     => port_str,
+        "DOS_SERIAL_SOCKET"     => eff_sock,
+        "FREEDOS_SERIAL_SOCKET" => eff_sock,
+        "MSDOS_SERIAL_SOCKET"   => eff_sock,
         "DOS_UPLOAD_CACHE_FILE" => (upload_cache_file && !upload_cache_file.to_s.strip.empty?) ? upload_cache_file.to_s.strip : nil
       )
 

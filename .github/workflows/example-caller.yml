@@ -14,7 +14,36 @@ on:
     branches: [ "main", "master" ]
 
 jobs:
+  self-test:
+    name: Self-Test c-ci Python & Ruby Suites
+    if: github.repository == 'SamuelMarks/c-ci'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout c-ci
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Install Python Test Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest pytest-cov pyyaml
+
+      - name: Run Ruby Minitest & Python Pytest Suites
+        run: |
+          ruby vagrant/test_dos_openwatcom_ci.rb
+          pytest test_msdos_ci.py test_precommit_isolation.py
+
   call-reusable-workflow:
+    if: github.repository != 'SamuelMarks/c-ci'
     # In a real project, this would be:
     # uses: SamuelMarks/c-ci/.github/workflows/c-cmake-ci.yml@master
     uses: ./.github/workflows/c-cmake-ci.yml
@@ -29,9 +58,5 @@ jobs:
       # msdos_versions: '4.0,2.0,1.25'
       # msdos_archs: 'I86,I386'
       # msdos_cmake_configure_flags: ''
-      # Example of passing arbitrary environment variables
-      env_vars: ${{ toJson(env) }}
-    env:
-      # These will be correctly injected as environment variables
-      GIT_CONFIG_PARAMETERS: "'init.defaultBranch=main'"
-      MY_CUSTOM_VAR: "Hello World"
+      # Example of passing arbitrary environment variables via JSON string
+      env_vars: '{"GIT_CONFIG_PARAMETERS": "''init.defaultBranch=main''", "MY_CUSTOM_VAR": "Hello World"}'

@@ -250,7 +250,7 @@ module DosOpenWatcomCI
     os_key: nil,
     project_dir: nil
   )
-    return ENV[env_var].to_i if ENV[env_var] && !ENV[env_var].strip.empty?
+    return ENV[env_var].to_i if ENV[env_var] && !ENV[env_var].strip.empty? && ENV[env_var].to_i.positive?
 
     dot_dir   = resolve_vagrant_dotfile_path(base_dir, project_dir: project_dir)
     port_file = File.join(dot_dir, state_filename)
@@ -296,7 +296,7 @@ module DosOpenWatcomCI
     os_key: nil,
     project_dir: nil
   )
-    return ENV[env_var].to_i if ENV[env_var] && !ENV[env_var].strip.empty?
+    return ENV[env_var].to_i if ENV[env_var] && !ENV[env_var].strip.empty? && ENV[env_var].to_i.positive?
 
     dot_dir   = resolve_vagrant_dotfile_path(base_dir, project_dir: project_dir)
     port_file = File.join(dot_dir, state_filename)
@@ -1145,9 +1145,16 @@ REAL_WCL16 = #{real_wcl16.inspect}
       dos_flavor    = (ENV["DOS_FLAVOR"] || "freedos").downcase
       dos_version   = ENV["DOS_VERSION"] || (dos_flavor == "msdos" ? "4.0" : "1.3")
       target_arch   = (ENV["DOS_TARGET_ARCH"] || "I86").upcase
-      serial_host   = ENV["DOS_SERIAL_HOST"] || ENV["MSDOS_SERIAL_HOST"] || ENV["FREEDOS_SERIAL_HOST"] || "127.0.0.1"
-      serial_port   = (ENV["DOS_SERIAL_PORT"] || ENV["MSDOS_SERIAL_PORT"] || ENV["FREEDOS_SERIAL_PORT"] || (dos_flavor == "msdos" ? "2324" : "2323")).to_i
-      serial_socket = ENV["DOS_SERIAL_SOCKET"]
+      serial_host   = [ENV["DOS_SERIAL_HOST"], ENV["MSDOS_SERIAL_HOST"], ENV["FREEDOS_SERIAL_HOST"]]
+                        .map { |v| v.to_s.strip }
+                        .find { |v| !v.empty? } || "127.0.0.1"
+      raw_port      = [ENV["DOS_SERIAL_PORT"], ENV["MSDOS_SERIAL_PORT"], ENV["FREEDOS_SERIAL_PORT"]]
+                        .map { |v| v.to_s.strip }
+                        .find { |v| !v.empty? && v.to_i.positive? }
+      serial_port   = (raw_port || (dos_flavor == "msdos" ? "2324" : "2323")).to_i
+      serial_socket = [ENV["DOS_SERIAL_SOCKET"], ENV["MSDOS_SERIAL_SOCKET"], ENV["FREEDOS_SERIAL_SOCKET"]]
+                        .map { |v| v.to_s.strip }
+                        .find { |v| !v.empty? }
       upload_cache  = ENV["DOS_UPLOAD_CACHE_FILE"]
 
       base = File.basename(exe_path, ".*").upcase.gsub(/[^A-Z0-9_]/, "")

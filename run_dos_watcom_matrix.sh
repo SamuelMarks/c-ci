@@ -268,7 +268,7 @@ trap 'cleanup' EXIT INT TERM HUP
 # @param $1 Canonical OS target (`freedos`, `msdos-4.0`, `msdos-2.0`, or `msdos-1.25`).
 # @param $2 DOS flavor (`freedos` or `msdos`).
 # @param $3 Normalized DOS version (`1.3`, `4.0`, `2.0`, or `1.25`).
-# @return 0 and prints the bound serial port on stdout; non-zero on failure.
+# @return 0 and prints the bound Unix serial socket path (or TCP serial port) on stdout; non-zero on failure.
 #
 start_standalone_vm() {
   _os_tag="$1"
@@ -295,7 +295,11 @@ start_standalone_vm() {
     File.write(out_json, JSON.generate(session.transform_keys(&:to_s)))
   ' "$_wdir" "$RESOLVED_BENTO_DIR" "$_flavor" "$_ver" "$_sfile" >&2
 
-  "$RUBY_BIN" -rjson -e 'puts JSON.parse(File.read(ARGV[0]))["serial_port"]' "$_sfile"
+  "$RUBY_BIN" -rjson -e '
+    meta = JSON.parse(File.read(ARGV[0]))
+    sock = meta["serial_socket"].to_s.strip
+    puts(sock.empty? ? meta["serial_port"] : sock)
+  ' "$_sfile"
 }
 
 if [ -n "$SMOKE_VM" ]; then

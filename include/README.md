@@ -15,7 +15,7 @@ This header provides the missing link for **Layer 1**.
 
 ### How to use it
 
-To enable compiler enforcement, include `c_error_percolation.h` and apply the `C_ERROR_NODISCARD` macro to your project's primary error type. 
+To enable compiler enforcement, include `c_error_percolation.h` and apply the `C_ERROR_NODISCARD` macro to your project's primary error type.
 
 #### 1. Applying to an Enum / Typedef (Recommended)
 
@@ -31,17 +31,17 @@ typedef enum C_ERROR_NODISCARD {
     RESULT_ERR_NETWORK
 } result_t;
 
-// You do NOT need to tag the function anymore. 
+// You do NOT need to tag the function anymore.
 // Returning result_t is enough.
 result_t connect_to_database(void);
 
 int main(void) {
     // ❌ COMPILER WARNING/ERROR: Return value discarded
-    connect_to_database(); 
-    
+    connect_to_database();
+
     // ✅ PASSES COMPILER: Value captured
     result_t rc = connect_to_database();
-    
+
     return 0;
 }
 ```

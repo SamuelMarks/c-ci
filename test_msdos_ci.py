@@ -960,3 +960,135 @@ def test_dos_shell_scripts_lifecycle_and_parallel_flags() -> None:
     )
     assert "DosOpenWatcomCI.resolve_vagrant_vm_name" in msdos_vf
     assert "DosOpenWatcomCI.resolve_vagrant_vm_name" in freedos_vf
+
+
+def test_resolve_msdos_workflow_archs_and_example_caller_schema() -> None:
+    """Verify `resolve_msdos_workflow_archs`, pre-commit propagation, and `example-caller.yml` schema."""
+    nl = chr(10)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        # 1. Explicit environment variable overrides (`MSDOS_ARCHS`, `DOS_MATRIX_ARCH`, default os.environ)
+        assert (
+            precommit_matrix.resolve_msdos_workflow_archs(
+                str(root), environ={"MSDOS_ARCHS": "I386"}
+            )
+            == "I386"
+        )
+        assert (
+            precommit_matrix.resolve_msdos_workflow_archs(
+                str(root), environ={"DOS_MATRIX_ARCH": "I86"}
+            )
+            == "I86"
+        )
+        with mock.patch.dict(os.environ, {"MSDOS_ARCHS": "I386"}, clear=False):
+            assert precommit_matrix.resolve_msdos_workflow_archs(str(root)) == "I386"
+
+        # 2. Missing .github/workflows directory defaults to "I86,I386"
+        assert (
+            precommit_matrix.resolve_msdos_workflow_archs(str(root), environ={})
+            == "I86,I386"
+        )
+
+        # 3. Workflow files with comments, non-YAML files, nested dirs, and `--arch I386`
+        wf_dir = root / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "README.txt").write_text("msdos_archs: I86" + nl, encoding="utf-8")
+        (wf_dir / "subdir.yml").mkdir()
+        (wf_dir / "ci.yml").write_text(
+            nl.join(
+                [
+                    "# msdos_archs: 'I86'",
+                    "env:",
+                    "  msdos_testing: true",
+                    "jobs:",
+                    "  test-dos:",
+                    "    steps:",
+                    "      - run: sh run_dos_watcom_matrix.sh --mode standalone --arch I386",
+                ]
+            )
+            + nl,
+            encoding="utf-8",
+        )
+        assert (
+            precommit_matrix.resolve_msdos_workflow_archs(str(root), environ={})
+            == "I386"
+        )
+
+        # 4. Reusable workflow `msdos_archs:` variants (`I386` then `all`, duplicate tokens, unrecognized fallback)
+        (wf_dir / "ci.yml").write_text(
+            f'with:{nl}  msdos_archs: "I386"{nl}  msdos_archs: "I386"{nl}  msdos_archs: \'all\'{nl}',
+            encoding="utf-8",
+        )
+        assert (
+            precommit_matrix.resolve_msdos_workflow_archs(str(root), environ={})
+            == "I386,I86"
+        )
+
+        (wf_dir / "ci.yml").write_text(
+            f"with:{nl}  msdos_archs: unknown_arch{nl}",
+            encoding="utf-8",
+        )
+        assert (
+            precommit_matrix.resolve_msdos_workflow_archs(str(root), environ={})
+            == "I86,I386"
+        )
+
+        # 5. Propagates workflow-inferred `I386` into `_run_build_job` and `_run_test_job`
+        (wf_dir / "ci.yml").write_text(
+            f"with:{nl}  msdos_testing: true{nl}  msdos_archs: 'I386'{nl}",
+            encoding="utf-8",
+        )
+        (root / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.15)\n", encoding="utf-8"
+        )
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(root)
+            with (
+                mock.patch.object(
+                    precommit_matrix,
+                    "resolve_c_ci_script",
+                    side_effect=lambda name: f"/mock/{name}",
+                ),
+                mock.patch.object(precommit_matrix, "is_tool", return_value=True),
+                mock.patch.object(
+                    precommit_matrix, "has_msdos_watcom", return_value=True
+                ),
+                mock.patch.object(precommit_matrix, "run_cmd") as run_mock,
+            ):
+                base_env = precommit_matrix.prepare_isolated_env(".", base_env={})
+                precommit_matrix._run_build_job("msdos", base_env)
+                bld_env = run_mock.call_args[1]["env"]
+                assert bld_env["MSDOS_ARCHS"] == "I386"
+
+                run_mock.reset_mock()
+                precommit_matrix._run_test_job("msdos", base_env)
+                tst_cmd = run_mock.call_args[0][0]
+                assert tst_cmd[tst_cmd.index("--arch") + 1] == "I386"
+        finally:
+            os.chdir(orig_cwd)
+
+    # 6. Validate `.github/workflows/example-caller.yml` obeys GitHub Actions reusable-caller schema
+    caller_path = REPO_ROOT / ".github" / "workflows" / "example-caller.yml"
+    caller_raw = caller_path.read_text(encoding="utf-8")
+    caller_wf = yaml.safe_load(caller_raw)
+    assert "self-test" in caller_wf["jobs"]
+    reusable_job = caller_wf["jobs"]["call-reusable-workflow"]
+    assert "uses" in reusable_job
+    forbidden_caller_keys = {
+        "env",
+        "runs-on",
+        "steps",
+        "defaults",
+        "timeout-minutes",
+        "continue-on-error",
+        "container",
+        "services",
+        "environment",
+        "outputs",
+    }
+    assert forbidden_caller_keys.isdisjoint(reusable_job.keys())
+    assert "toJson(env)" not in caller_raw
+    parsed_env_vars = json.loads(reusable_job["with"]["env_vars"])
+    assert parsed_env_vars["MY_CUSTOM_VAR"] == "Hello World"

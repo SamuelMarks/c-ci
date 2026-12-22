@@ -627,6 +627,69 @@ def is_msdos_opted_in(repo_dir: str = ".") -> bool:
     return False
 
 
+def resolve_msdos_workflow_archs(
+    repo_dir: str = ".",
+    environ: MutableMapping[str, str] | None = None,
+) -> str:
+    """Resolve target MS-DOS architectures from environment overrides or workflow YAML files.
+
+    Checks ``MSDOS_ARCHS`` and ``DOS_MATRIX_ARCH`` in ``environ`` first, then scans
+    ``.github/workflows/*.yml`` and ``.github/workflows/*.yaml`` for explicit
+    ``msdos_archs: ...`` reusable-workflow inputs or ``run_dos_watcom_matrix.sh``
+    ``--arch <list>`` flags, defaulting to ``"I86,I386"``.
+
+    Args:
+        repo_dir (str): Root directory of the consuming project. Defaults to ``"."``.
+        environ (Optional[MutableMapping[str, str]]): Optional environment mapping
+            inspected for ``MSDOS_ARCHS`` and ``DOS_MATRIX_ARCH``.
+
+    Returns:
+        str: Comma-separated uppercase MS-DOS architecture list (e.g., ``"I386"`` or ``"I86,I386"``).
+    """
+    env = environ if environ is not None else os.environ
+    for env_key in ("MSDOS_ARCHS", "DOS_MATRIX_ARCH"):
+        raw_env = env.get(env_key, "").strip()
+        if raw_env:
+            return raw_env
+
+    wf_dir = os.path.join(repo_dir, ".github", "workflows")
+    if not os.path.isdir(wf_dir):
+        return "I86,I386"
+
+    input_re = re.compile(
+        r"^\s*msdos_archs\s*:\s*(?:'([^']+)'|\"([^\"]+)\"|([^\s#]+))\s*(?:#.*)?$",
+        re.IGNORECASE,
+    )
+    cli_re = re.compile(
+        r"--arch(?:=|\s+)(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_,]+))",
+        re.IGNORECASE,
+    )
+    discovered: list[str] = []
+    for fname in sorted(os.listdir(wf_dir)):
+        if not fname.endswith((".yml", ".yaml")):
+            continue
+        fpath = os.path.join(wf_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.lstrip().startswith("#"):
+                    continue
+                for regex in (input_re, cli_re):
+                    match = regex.search(line)
+                    if match:
+                        raw_val = next(g for g in match.groups() if g is not None)
+                        for tok in re.findall(r"[A-Za-z0-9]+", raw_val):
+                            up_tok = tok.upper()
+                            if up_tok == "ALL":
+                                for arch_cand in ("I86", "I386"):
+                                    if arch_cand not in discovered:
+                                        discovered.append(arch_cand)
+                            elif up_tok in ("I86", "I386") and up_tok not in discovered:
+                                discovered.append(up_tok)
+    return ",".join(discovered) if discovered else "I86,I386"
+
+
 def has_msdos_watcom() -> bool:
     """Check whether host prerequisites for standalone OpenWatcom + QEMU MS-DOS testing exist.
 
@@ -936,7 +999,9 @@ def _run_build_job(toolchain: str | None, base_env: dict[str, str]) -> None:
             return
         build_sh = resolve_c_ci_script("build_dos_watcom.sh")
         if build_sh and is_tool("sh") and is_tool("cmake"):
-            run_cmd(["sh", build_sh], env=base_env)
+            env = base_env.copy()
+            env["MSDOS_ARCHS"] = resolve_msdos_workflow_archs(".", environ=env)
+            run_cmd(["sh", build_sh], env=env)
         else:
             print(
                 "OpenWatcom DOS build script or prerequisites not found on this host. Skipping."
@@ -970,7 +1035,7 @@ def _run_test_job(toolchain: str | None, base_env: dict[str, str]) -> None:
             print("run_dos_watcom_matrix.sh not found. Skipping.")
             return
         os_targets = base_env.get("MSDOS_VERSIONS", "msdos")
-        arch_targets = base_env.get("MSDOS_ARCHS", "I86,I386")
+        arch_targets = resolve_msdos_workflow_archs(".", environ=base_env)
         run_cmd(
             [
                 "sh",

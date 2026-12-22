@@ -261,6 +261,10 @@ class TestDosOpenWatcomCI < Minitest::Test
           dos_version: "4.0"
         )
         assert system(RbConfig.ruby, "-c", emu_rb, out: File::NULL, err: File::NULL)
+        emu_src = File.read(emu_rb)
+        assert_includes emu_src, "!v.empty? && v.to_i.positive?"
+        assert_includes emu_src, 'ENV["MSDOS_SERIAL_SOCKET"]'
+        assert_includes emu_src, 'ENV["FREEDOS_SERIAL_SOCKET"]'
         tc_content = File.read(tc_file)
         refute_includes tc_content, "system dos4g"
 
@@ -332,13 +336,14 @@ class TestDosOpenWatcomCI < Minitest::Test
     refute_includes rb_src, "LINK.EXE MSDOS.OBJ,MSDOS.EXE,NUL,NUL;"
   end
 
-  # Verifies `run_dos_watcom_matrix.sh` traps `EXIT INT TERM HUP` and isolates `serial_port` stdout.
+  # Verifies `run_dos_watcom_matrix.sh` traps `EXIT INT TERM HUP` and prints `serial_socket` or `serial_port` on stdout.
   def test_run_dos_watcom_matrix_traps_exit_and_isolates_serial_port_stdout
     sh_src = File.read(File.expand_path("../run_dos_watcom_matrix.sh", __dir__))
     assert_includes sh_src, "trap 'cleanup' EXIT INT TERM HUP"
     assert_includes sh_src, 'export DOS_SESSION_OWNER_PID="$$"'
     assert_includes sh_src, ">&2"
-    assert_includes sh_src, 'JSON.parse(File.read(ARGV[0]))["serial_port"]'
+    assert_includes sh_src, 'meta["serial_socket"]'
+    assert_includes sh_src, 'puts(sock.empty? ? meta["serial_port"] : sock)'
   end
 
   # Verifies `pid_alive?`, `with_exclusive_file_lock` contention logging, and `write_file_if_changed!`.
@@ -866,9 +871,12 @@ class TestDosOpenWatcomCI < Minitest::Test
       File.write(File.join(ow_dir, "binl64", "wcl386"), "")
 
       sys_calls = []
+      sys_envs  = []
       sys_stub = lambda do |*args, **kwargs|
         _ = kwargs
-        cmd_idx = args.first.is_a?(Hash) ? 1 : 0
+        has_env = args.first.is_a?(Hash)
+        sys_envs << args.first if has_env
+        cmd_idx = has_env ? 1 : 0
         exe     = args[cmd_idx]
         rest    = args[(cmd_idx + 1)..-1]
         sys_calls << [exe, *rest]
@@ -917,6 +925,7 @@ class TestDosOpenWatcomCI < Minitest::Test
                     compiled: par_map["I86"],
                     dos_flavor: :msdos,
                     dos_version: "4.0",
+                    serial_port: 0,
                     serial_socket: "/tmp/fake.sock",
                     upload_cache_file: File.join(dir, "up.json"),
                     machine: fake_machine,
@@ -926,6 +935,45 @@ class TestDosOpenWatcomCI < Minitest::Test
                   )
                 end
                 assert closed_flag
+                unix_ctest_env = sys_envs.last
+                assert_nil unix_ctest_env["DOS_SERIAL_PORT"]
+                assert_nil unix_ctest_env["MSDOS_SERIAL_PORT"]
+                assert_nil unix_ctest_env["FREEDOS_SERIAL_PORT"]
+                assert_equal "/tmp/fake.sock", unix_ctest_env["DOS_SERIAL_SOCKET"]
+                assert_equal "/tmp/fake.sock", unix_ctest_env["MSDOS_SERIAL_SOCKET"]
+                assert_equal "/tmp/fake.sock", unix_ctest_env["FREEDOS_SERIAL_SOCKET"]
+
+                # TCP mode (positive serial_port, nil serial_socket) exports port strings and nil sockets
+                assert DosOpenWatcomCI.execute_ctest_on_dos_vm!(
+                  compiled: par_map["I86"],
+                  dos_flavor: :msdos,
+                  dos_version: "4.0",
+                  serial_port: 41_234,
+                  serial_socket: nil,
+                  provision_guest: false,
+                  log_info: ->(_m) {}
+                )
+                tcp_ctest_env = sys_envs.last
+                assert_equal "41234", tcp_ctest_env["DOS_SERIAL_PORT"]
+                assert_equal "41234", tcp_ctest_env["MSDOS_SERIAL_PORT"]
+                assert_equal "41234", tcp_ctest_env["FREEDOS_SERIAL_PORT"]
+                assert_nil tcp_ctest_env["DOS_SERIAL_SOCKET"]
+                assert_nil tcp_ctest_env["MSDOS_SERIAL_SOCKET"]
+                assert_nil tcp_ctest_env["FREEDOS_SERIAL_SOCKET"]
+
+                # resolve_serial_port & resolve_qemu_ssh_port ignore "0" env values
+                with_temp_env("MSDOS_SERIAL_PORT" => "0", "MSDOS_QEMU_SSH_PORT" => "0", "VAGRANT_DOTFILE_PATH" => File.join(dir, "vdot")) do
+                  rp = DosOpenWatcomCI.resolve_serial_port(dir, "127.0.0.1", env_var: "MSDOS_SERIAL_PORT", state_filename: "ms_p")
+                  sp = DosOpenWatcomCI.resolve_qemu_ssh_port(dir, "127.0.0.1", env_var: "MSDOS_QEMU_SSH_PORT", state_filename: "ms_sp")
+                  assert_operator rp, :>, 0
+                  assert_operator sp, :>, 0
+                  DosOpenWatcomCI.release_reserved_tcp_port(rp)
+                  DosOpenWatcomCI.release_reserved_tcp_port(sp)
+                end
+                with_temp_env("MSDOS_SERIAL_PORT" => "42324", "MSDOS_QEMU_SSH_PORT" => "52324") do
+                  assert_equal 42_324, DosOpenWatcomCI.resolve_serial_port(dir, "127.0.0.1", env_var: "MSDOS_SERIAL_PORT")
+                  assert_equal 52_324, DosOpenWatcomCI.resolve_qemu_ssh_port(dir, "127.0.0.1", env_var: "MSDOS_QEMU_SSH_PORT")
+                end
 
                 # Full run_dos_matrix! in standalone parallel mode
                 fake_session = {
